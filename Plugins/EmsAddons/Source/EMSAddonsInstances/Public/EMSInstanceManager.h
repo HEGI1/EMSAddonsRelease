@@ -95,7 +95,7 @@ protected:
 	static bool IsLevelReadyForSourceDiscovery(const ULevel* Level);
 
 private:
-	static constexpr int32 MaxReplacementSources = 512;
+	static constexpr int32 MaxReplacementSources = 4096;
 
 	UPROPERTY(SaveGame)
 	TArray<FEMSInstanceReplacementSource> SavedReplacementSources;

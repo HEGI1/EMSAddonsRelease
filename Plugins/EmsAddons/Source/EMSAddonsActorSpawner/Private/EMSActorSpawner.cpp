@@ -321,8 +321,7 @@ bool AEMSActorSpawner::IsEMSBusy() const
 #if WITH_DEV_AUTOMATION_TESTS
 	if (bForceEMSBusyForTests) return true;
 #endif
-	const UEMSObject* EMS = ResolveEMSObject();
-	return EMS && (EMS->IsInitialWorldPartitionLoading() || EMS->IsAsyncTaskActive(false));
+	return EMSAddons::IsLevelPersistenceBusy(ResolveEMSObject(), GetLevel());
 }
 
 void AEMSActorSpawner::RecordGameplayDestruction(const FGuid& LocalId)
@@ -393,8 +392,18 @@ AActor* AEMSActorSpawner::SpawnActor(
 	FEMSSpawnedActorId& OutActorId)
 {
 	OutActorId = FEMSSpawnedActorId();
-	if (!CanMutateSpawnedActors() || bCapturingState || (IsEMSBusy() && bRestoreFinished) || !ActorClass || !WorldTransform.IsValid())
+	if (!CanMutateSpawnedActors() || bCapturingState || !ActorClass || !WorldTransform.IsValid())
 	{
+		return nullptr;
+	}
+	if (IsEMSBusy() && !bInRestoreCallbacks)
+	{
+		UE_LOG(
+			LogEMSAddonsActorSpawner,
+			Warning,
+			TEXT("Rejected SpawnActor while an EMS level save or load is active. Retry after it completes. Spawner=%s Class=%s"),
+			*GetPathName(),
+			*ActorClass->GetPathName());
 		return nullptr;
 	}
 
@@ -864,7 +873,7 @@ bool AEMSActorSpawner::DestroySpawnedActor(FEMSSpawnedActorId ActorId)
 {
 	return CanMutateSpawnedActors()
 		&& ActorId.IsValid()
-		&& FindRecord(ActorId.Guid)
+		&& (FindRecord(ActorId.Guid) || LiveActorsById.Contains(ActorId.Guid))
 		&& DestroyLiveActor(ActorId.Guid, EEMSSpawnerDestructionContext::Gameplay, true);
 }
 
@@ -896,8 +905,6 @@ bool AEMSActorSpawner::DestroyLiveActor(
 		return true;
 	}
 
-	const EEMSSpawnerDestructionContext PreviousContext = ActiveDestructionContext;
-	ActiveDestructionContext = Context;
 	TGuardValue<AActor*> DestructionActor(ActiveDestructionActor, Actor);
 	const FName OriginalName = Actor->GetFName();
 	const FString OriginalPath = Actor->GetPathName();
@@ -914,7 +921,6 @@ bool AEMSActorSpawner::DestroyLiveActor(
 			REN_DontCreateRedirectors | REN_NonTransactional);
 		if (!bRenamedForReplacement)
 		{
-			ActiveDestructionContext = PreviousContext;
 			UE_LOG(
 				LogEMSAddonsActorSpawner,
 				Warning,
@@ -925,7 +931,6 @@ bool AEMSActorSpawner::DestroyLiveActor(
 	}
 
 	const bool bDestroyed = Actor->Destroy() || !IsValid(Actor);
-	ActiveDestructionContext = PreviousContext;
 	if (!bDestroyed)
 	{
 		if (bRenamedForReplacement && IsValid(Actor)
@@ -1014,11 +1019,20 @@ AActor* AEMSActorSpawner::GetSpawnedActor(FEMSSpawnedActorId ActorId) const
 TArray<AActor*> AEMSActorSpawner::GetAllSpawnedActors() const
 {
 	TArray<AActor*> Result;
+	TSet<FGuid> SeenIds;
 	for (const FEMSSpawnedActorRecord& Record : SpawnedActorManifest)
 	{
 		if (AActor* Actor = GetSpawnedActor(FEMSSpawnedActorId(Record.LocalId)))
 		{
 			Result.Add(Actor);
+			SeenIds.Add(Record.LocalId);
+		}
+	}
+	for (const TPair<FGuid, TObjectPtr<AActor>>& Pair : LiveActorsById)
+	{
+		if (!SeenIds.Contains(Pair.Key) && IsValid(Pair.Value.Get()))
+		{
+			Result.Add(Pair.Value.Get());
 		}
 	}
 	return Result;
@@ -1113,6 +1127,7 @@ bool AEMSActorSpawner::SaveActorState(AActor* Actor, TArray<uint8>& OutBinary)
 	}
 
 	FGameObjectSaveData SaveData;
+	EMSAddons::PrepareActorStructProperties(Actor);
 	EMSObject->SaveActorToBinary(Actor, SaveData);
 	return EMSAddons::PackActorSaveData(SaveData, OutBinary);
 }
@@ -1141,6 +1156,7 @@ bool AEMSActorSpawner::LoadActorState(
 
 	// Newly reconstructed actors execute ActorPreLoad before FinishSpawning,
 	// matching EMS Core. Tell the binary loader not to execute it a second time.
+	EMSAddons::PrepareActorStructProperties(Actor);
 	EMSObject->LoadActorFromBinary(Actor, SaveData, bDeferredSpawn);
 	return true;
 }
@@ -1213,6 +1229,7 @@ void AEMSActorSpawner::RestoreSpawnedActors()
 		return;
 	}
 
+	TGuardValue<bool> RestoreCallbackGuard(bInRestoreCallbacks, true);
 	bRestoreFinished = false;
 	bRestoreHadFailure = false;
 	bRestoreHadSkippedRecord = false;

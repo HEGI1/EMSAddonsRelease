@@ -1,9 +1,20 @@
 //Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
 #include "EMSAddonsActorBinary.h"
 
+#include "Components/ActorComponent.h"
+#include "Components/ChildActorComponent.h"
+#include "EMSActorSaveInterface.h"
+#include "EMSAsyncLoadGame.h"
+#include "EMSAsyncSaveGame.h"
+#include "EMSAsyncStream.h"
 #include "EMSData.h"
+#include "EMSObject.h"
+#include "EMSPluginSettings.h"
+#include "Engine/Level.h"
+#include "GameFramework/Actor.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
+#include "UObject/UObjectIterator.h"
 
 namespace
 {
@@ -46,6 +57,93 @@ bool EMSAddons::UnpackActorSaveData(const TArray<uint8>& Binary, FGameObjectSave
 		return false;
 	}
 
+	OutSaveData = FGameObjectSaveData();
 	Reader << OutSaveData;
 	return !Reader.IsError();
+}
+
+void EMSAddons::PrepareActorStructProperties(const AActor* Actor)
+{
+	if (!Actor || !UEMSPluginSettings::Get()->bAutoSaveStructs)
+	{
+		return;
+	}
+
+	FStructHelpers::SerializeStruct(Actor);
+
+	if (!UEMSObject::HasSaveInterface(Actor))
+	{
+		return;
+	}
+
+	TArray<UActorComponent*> SourceComps;
+	IEMSActorSaveInterface::Execute_ComponentsToSave(const_cast<AActor*>(Actor), SourceComps);
+
+	for (UActorComponent* Component : Actor->GetComponents())
+	{
+		if (UEMSObject::HasComponentSaveInterface(Component))
+		{
+			SourceComps.AddUnique(Component);
+		}
+	}
+
+	for (const UActorComponent* Component : SourceComps)
+	{
+		if (!Component)
+		{
+			continue;
+		}
+
+		FStructHelpers::SerializeStruct(Component);
+
+		if (const UChildActorComponent* ChildActorComp = Cast<UChildActorComponent>(Component))
+		{
+			if (const AActor* ChildActor = ChildActorComp->GetChildActor())
+			{
+				FStructHelpers::SerializeStruct(ChildActor);
+			}
+		}
+	}
+}
+
+bool EMSAddons::IsLevelPersistenceBusy(const UEMSObject* EMS, const ULevel* StreamingLevel)
+{
+	if (!EMS)
+	{
+		return false;
+	}
+
+	if (EMS->IsInitialWorldPartitionLoading())
+	{
+		return true;
+	}
+
+	for (TObjectIterator<UEMSAsyncLoadGame> It; It; ++It)
+	{
+		if (IsValid(*It) && It->IsActive() && It->Mode != ESaveGameMode::MODE_Player)
+		{
+			return true;
+		}
+	}
+
+	for (TObjectIterator<UEMSAsyncSaveGame> It; It; ++It)
+	{
+		if (IsValid(*It) && It->IsActive() && It->Mode != ESaveGameMode::MODE_Player)
+		{
+			return true;
+		}
+	}
+
+	if (StreamingLevel)
+	{
+		for (TObjectIterator<UEMSAsyncStream> It; It; ++It)
+		{
+			if (IsValid(*It) && It->IsActive() && It->StreamingLevel == StreamingLevel)
+			{
+				return true;
+			}
+		}
+	}
+
+	return false;
 }

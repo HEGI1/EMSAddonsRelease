@@ -314,12 +314,41 @@ bool AEMSGeometryCollectionActor::ApplyGameThreadState(FText& OutReason)
 		return false;
 	}
 
+	if (UWorld* World = GetWorld(); World && World->IsGameWorld())
+	{
+		// ResetState calls ResetDynamicCollection(), clearing BrokenAndDecayedStates
+		// (including IsRootBroken) which SetRestState/SetInitialClusterBreaks alone leave stale.
+		GeometryCollectionComponent->ResetState();
+	}
+
+	const int32 SavedCount = PersistedState.PieceTransforms.Num();
+	const TSharedPtr<FGeometryCollection, ESPMode::ThreadSafe> RestData =
+		GeometryCollectionComponent->GetRestCollection()->GetGeometryCollection();
+	const TSet<int32> BrokenSet(PersistedState.BrokenIndices);
+
 	TArray<FTransform> RestoredTransforms = PersistedState.PieceTransforms;
 	GeometryCollectionComponent->SetRestState(MoveTemp(RestoredTransforms));
 	GeometryCollectionComponent->SetInitialClusterBreaks(PersistedState.BrokenIndices);
+
+	// Write both transforms and full HasParent flags before RecreatePhysicsState so
+	// FGeometryCollectionPhysicsProxy::Initialize builds the restored cluster hierarchy.
+	if (FGeometryDynamicCollection* PreRecreateCollection = GetPersistenceDynamicCollection();
+		PreRecreateCollection && PreRecreateCollection->GetNumTransforms() == SavedCount)
+	{
+		for (int32 Index = 0; Index < SavedCount; ++Index)
+		{
+			PreRecreateCollection->SetTransform(
+				Index,
+				FTransform3f(PersistedState.PieceTransforms[Index]));
+			PreRecreateCollection->SetHasParent(
+				Index,
+				RestData->Parent[Index] != INDEX_NONE && !BrokenSet.Contains(Index));
+		}
+		PreRecreateCollection->MakeDirty();
+	}
+
 	GeometryCollectionComponent->RecreatePhysicsState();
 
-	const int32 SavedCount = PersistedState.PieceTransforms.Num();
 	FGeometryDynamicCollection* CurrentDynamicCollection =
 		GetPersistenceDynamicCollection();
 	if (!CurrentDynamicCollection
@@ -329,9 +358,6 @@ bool AEMSGeometryCollectionActor::ApplyGameThreadState(FText& OutReason)
 		return false;
 	}
 
-	const TSharedPtr<FGeometryCollection, ESPMode::ThreadSafe> RestData =
-		GeometryCollectionComponent->GetRestCollection()->GetGeometryCollection();
-	const TSet<int32> BrokenSet(PersistedState.BrokenIndices);
 	for (int32 Index = 0; Index < SavedCount; ++Index)
 	{
 		CurrentDynamicCollection->SetTransform(
@@ -712,7 +738,10 @@ bool AEMSGeometryCollectionActor::IsGeometryRuntimeReadyForRestore() const
 
 bool AEMSGeometryCollectionActor::RequiresPhysicsProxySynchronization() const
 {
-	return GeometryCollectionComponent->ShouldCreatePhysicsState();
+	// UGeometryCollectionComponent::ShouldCreatePhysicsState() always returns true in UE 5.8,
+	// but OnCreatePhysicsState() only creates a Chaos PhysicsProxy when simulation is enabled.
+	return GeometryCollectionComponent->ShouldCreatePhysicsState()
+		&& GeometryCollectionComponent->BodyInstance.bSimulatePhysics;
 }
 
 bool AEMSGeometryCollectionActor::IsPhysicsRuntimeReadyForRestore() const

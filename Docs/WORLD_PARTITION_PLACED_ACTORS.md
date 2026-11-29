@@ -7,9 +7,9 @@ Use **EMS World Partition Placed Component** for actors placed in the editor tha
 1. Add the **EMS Actor Save Interface** to the actor class.
 2. Place the actor in the **main** World Partition map.
 3. Add one **EMS World Partition Placed Component** to the class or the placed actor in the editor.
-4. Save the map, then save and load normally through EMS.
+4. Save the map. Keep **Level** enabled on the EMS save and load nodes. For automatic cell persistence, use the [streaming settings below](#multiple-maps-and-older-saves).
 
-The component turns off the actor's **Is Spatially Loaded** setting automatically; leave it off. Adding the component at runtime has no effect.
+Leave **Is Spatially Loaded** off. The component sets it automatically when you author the actor in the editor.
 
 ## Good to know
 
@@ -28,18 +28,18 @@ The component turns off the actor's **Is Spatially Loaded** setting automaticall
 
 ## Multiple maps and older saves
 
-Each map keeps its own actors. To keep several World Partition maps in one save slot, set EMS **Multi-Level Saving** to **Basic** or **Full**. With **Disabled** or **Streaming**, EMS keeps only the current map's data.
+For automatic EMS cell saving and loading, enable **Streaming Saving** and set **Multi-Level Saving** to **Streaming** for one map or **Full** for multiple maps. **Basic** can keep the registries for multiple persistent maps. Use **Full** when those maps also need automatic cell saving and loading.
+
+Use EMS **Runtime Classes** redirects if you rename a saved actor class.
 
 **Saves from before 1.3.0** don't restore these actors: they return to their editor-placed state, including ones the player destroyed, and a warning is logged. Save again to write data in the new format. A save with no data for an actor also uses its editor-placed state.
 
 ## Blueprint nodes
 
-Use **Get World Subsystem** → **EMS World Partition Placed Subsystem** for the queries. **Get Placement Id** is on the component.
+Use **Get World Subsystem** → **EMS World Partition Placed Subsystem** for the subsystem queries. **Is Managed Actor Removal In Progress** is a Blueprint library node (callable directly from the actor's **End Play**), and **Get Placement Id** is on the component.
 
 | Task | Nodes |
 | --- | --- |
-| Check an actor | **Is Placed Actor Managed**, **Is Managed Actor Removal In Progress**, **Is Capturing Authored Defaults** |
+| Check an actor | **Is Placed Actor Managed**, **Is Capturing Authored Defaults** (subsystem); **Is Managed Actor Removal In Progress** (Blueprint library) |
 | List loaded actors | **Get Managed Placed Actors** |
 | Read the actor's saved ID | **Get Placement Id** |
-
-The component has no settings.

@@ -6,13 +6,13 @@ Use **EMS Level Sequence Actor** to save where a Level Sequence is in its playba
 
 1. Place an **EMS Level Sequence Actor** instead of the standard Level Sequence Actor.
 2. Assign its Level Sequence and set up playback as usual.
-3. Save and load normally through EMS.
+3. Save and load with **Level** enabled on the EMS nodes.
 
 It works in streamed levels and World Partition.
 
 ## Good to know
 
-- Playing, paused, stopped, and finished states are all restored, along with loop progress.
+- Playing, paused, stopped, and finished sequences restore their playback state and loop progress. Authored **Auto Play** waits for EMS startup so saved playback can take precedence.
 - To keep a cutscene paused after loading until gameplay starts it, turn off **Resume If Playing**.
 - If the sequence's actors are in an area that hasn't streamed in yet, restoration waits up to **Restore Timeout**, then restores what it can.
 - Saving and restoration run on the server or in standalone. Replication is your project's responsibility.
@@ -24,7 +24,7 @@ It works in streamed levels and World Partition.
 | Play forward with a loop count | **Play Looping** (`-1` forever, `0` once, `N` for N repeats) |
 | Check whether restoration finished, and how | **Is EMS Addon Restore Complete**, **Get EMS Addon Restore Result** |
 
-The normal Level Sequence playback nodes still work. Use the actor as **Target**. "Complete" doesn't always mean "succeeded"; check the result.
+The normal Level Sequence playback nodes still work. Use the actor as **Target** and read the result to check for success.
 
 ## Events
 

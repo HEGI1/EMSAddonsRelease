@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.2 - 2026-11-29
+
+### Fixed
+
+- **Autosave and Checkpoints:** checkpoints and autosave requests wait for World Partition startup. The loaded-progress guard still holds periodic and map-load autosaves after automatic World Partition startup or while existing Player data is awaiting load.
+- **Autosave and Checkpoints:** **Load Save** and **Load Last Checkpoint** honor EMS **Level Redirects**, including package paths, asset paths, and legacy short map names. Loads verify the slot switch and keep the initiating EMS user across travel. Reloading the current checkpoint also clears cached session data.
+- **Autosave and Checkpoints:** invalid **Save Data Flags** are rejected before saving or opening a map. **Manual Save** and same-map **Load Last Checkpoint** report immediate rejection through their return value.
+- **Autosave and Checkpoints:** carried custom files and checkpoint records keep their previous backups, including when the new save removes a file. Damaged primaries and incomplete retries preserve healthy backups. Writing labels and checkpoint records no longer creates empty slot backups or changes previous timestamps.
+- **Autosave and Checkpoints:** slot details fall back to the save type inferred from the slot name when metadata is unreadable. Recovery verifies on-disk metadata before trusting a completion marker.
+- **Autosave and Checkpoints:** **Reset Checkpoint** detaches pending or in-flight activations. **On Checkpoint Activated** fires before **On Autosave Started**. Clients cannot arm periodic autosaves.
+- **Autosave and Checkpoints:** a successful direct EMS **Save Game Actors** call clears the incomplete status of the slot it wrote when it covers the configured save data. Completion uses the original slot and user even if the callback changes either.
+- **Autosave and Checkpoints:** interrupted in-place autosaves keep partially written slots out of the save list, while saves rejected by EMS before writing keep the existing slot available. Player-only **Load Save** and **Load Last Checkpoint** proceed when EMS is already loading Level data on arrival, and cross-map **Load Last Checkpoint** adopts an arrival **Begin Play** EMS load (**Is Checkpoint Load In Progress** is now exposed to Blueprint). Repeatable and Player-only checkpoints unlock after **Load Save**, moved checkpoints keep their authored position on load, and slot metadata no longer enters EMS's cached custom saves.
+- **Actor Spawner and World Partition:** managed actors honor EMS's **Auto Save Structs** (preserving Blueprint User-Defined Structs on actors, save components, and child actors). Unrelated streaming loads and Player-only EMS tasks no longer block **Spawn Actor**, **Spawn World Partition Runtime Actor**, or **Replace Instance**.
+- **Actor Spawner:** **Spawn Actor** works from **On Restore Finished** while EMS is finishing the load. **Spawned Actor Id** persists without **Auto Save Structs**, and adopted duplicate actors appear in **Get All Spawned Actors** and work with **Destroy Spawned Actor** immediately.
+- **Level Sequence:** deferred-spawned sequence actors preserve their authored **Auto Play** setting during restoration. Sequences with Spawnables no longer stall for the restore timeout waiting on Spawnable child bindings, paused boundary positions no longer wrap on restore, **Pause At End** sequences restore as paused, and **Play Looping** starts forward playback as documented.
+- **World Partition Runtime and Placed Actors:** restoration honors EMS **Runtime Classes** redirects. Support checks recognize blocking collision on vehicle, destructible, and custom channels, and resting-contact traces detect sloped Landscapes. Runtime actors retain their gravity setting through streaming holds, restore immediately on load completion, and allow restore callbacks to change the actor list. Incremental **Load Game Actors** (`Full Reload` unchecked) preserves managed runtime and placed actors instead of resetting them, placed AI pawns with **Auto Possess AI** set to **Placed in World** keep their AI Controller after dormancy, and deferred placed-actor dormancy preserves its required support cell.
+- **Instanced Meshes and Foliage:** loading an earlier save while a mutated sublevel or cell is hidden preserves its authored baseline. Generated replacement components clear inherited material overrides, attach properly when the source is the actor's root, and support up to 4096 replacement sources.
+- **Geometry Collection:** in-place reloads from fractured to intact rebuild Chaos clusters and clear broken root state, and non-simulating collections restore immediately instead of timing out.
+- **Physics Streaming Guard:** if gameplay re-enables gravity during a hold, a save records that updated setting. Releasing a hold clears any pending deferred character movement hold, and root-change detection ticks at a coarse interval instead of every frame.
+
 ## 1.4.0 - 2026-11-24
 
 ### Fixed

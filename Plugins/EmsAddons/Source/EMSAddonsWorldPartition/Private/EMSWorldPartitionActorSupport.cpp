@@ -2,11 +2,18 @@
 #include "EMSWorldPartitionActorSupport.h"
 #include "CollisionQueryParams.h"
 #include "Components/PrimitiveComponent.h"
+#include "EMSAddonsActorBinary.h"
+#include "EMSData.h"
+#include "EMSObject.h"
+#include "EMSPhysicsStreamingGuardComponent.h"
 #include "EMSWorldPartitionCellResolver.h"
+#include "Engine/EngineTypes.h"
+#include "Engine/HitResult.h"
 #include "Engine/LevelStreaming.h"
 #include "Engine/World.h"
 #include "Engine/Level.h"
 #include "GameFramework/Pawn.h"
+#include "UObject/StrongObjectPtr.h"
 #include "WorldPartition/WorldPartitionLevelStreamingDynamic.h"
 #include "WorldPartition/WorldPartitionRuntimeLevelStreamingCell.h"
 
@@ -40,26 +47,38 @@ namespace
 			return;
 		}
 
-		//Otherwise, trace a short distance below the bounds for resting contact: 2 units of
-		//overlap tolerance plus 20 units of reach, enough to catch normal physics settling
-		//jitter without reaching far enough to hit unrelated geometry below a gap.
+		//Otherwise, trace a short distance below the bounds for resting contact: start
+		//from at least the bounds center so sloped terrain or tilted bodies do not start
+		//the downward ray underneath single-sided Landscape collision.
 		FVector BoundsOrigin;
 		FVector BoundsExtent;
 		Actor->GetActorBounds(true, BoundsOrigin, BoundsExtent, false);
-		const FVector Start(BoundsOrigin.X, BoundsOrigin.Y, BoundsOrigin.Z - BoundsExtent.Z + 2.0);
-		const FVector End = Start - FVector(0.0, 0.0, 22.0);
-		FHitResult Hit;
+		const FVector Start(
+			BoundsOrigin.X,
+			BoundsOrigin.Y,
+			FMath::Max(BoundsOrigin.Z, BoundsOrigin.Z - BoundsExtent.Z + 2.0));
+		const FVector End(
+			BoundsOrigin.X,
+			BoundsOrigin.Y,
+			BoundsOrigin.Z - BoundsExtent.Z - 20.0);
+		TArray<FHitResult> Hits;
 		const FCollisionQueryParams QueryParams(NAME_None, false, Actor);
-		const FCollisionObjectQueryParams ObjectParams(
-			ECC_TO_BITFIELD(ECC_WorldStatic)
-			| ECC_TO_BITFIELD(ECC_WorldDynamic)
-			| ECC_TO_BITFIELD(ECC_PhysicsBody));
-		if (World->LineTraceSingleByObjectType(Hit, Start, End, ObjectParams, QueryParams))
+		// Supporting geometry may use Vehicle, Destructible, or a custom object channel.
+		// Multi-trace + mutual blocking + physics collision skips overlap triggers/volumes
+		// and finds the actual supporting floor beneath them.
+		const FCollisionObjectQueryParams ObjectParams(FCollisionObjectQueryParams::AllObjects);
+		World->LineTraceMultiByObjectType(Hits, Start, End, ObjectParams, QueryParams);
+		for (const FHitResult& Hit : Hits)
 		{
-			if (const UPrimitiveComponent* HitComponent = Hit.GetComponent())
+			UPrimitiveComponent* HitComponent = Hit.GetComponent();
+			if (!HitComponent
+				|| RootPrimitive->GetCollisionResponseToComponent(HitComponent) != ECR_Block
+				|| !CollisionEnabledHasPhysics(HitComponent->GetCollisionEnabled()))
 			{
-				OutContactLevel = HitComponent->GetComponentLevel();
+				continue;
 			}
+			OutContactLevel = HitComponent->GetComponentLevel();
+			break;
 		}
 	}
 }
@@ -97,4 +116,60 @@ bool EMSAddonsWorldPartition::IsActorSupportedByLevel(UWorld* World, AActor* Act
 	const ULevel* ContactLevel;
 	GetSupportLevels(World, Actor, BaseLevel, ContactLevel);
 	return Level == BaseLevel || Level == ContactLevel;
+}
+
+bool EMSAddonsWorldPartition::SaveActorToBinaryPreservingGravity(AActor* Actor, TArray<uint8>& OutBinary)
+{
+	OutBinary.Reset();
+	if (!IsValid(Actor))
+	{
+		return false;
+	}
+	UEMSObject* EMSObject = UEMSObject::Get(Actor);
+	if (!IsValid(EMSObject))
+	{
+		return false;
+	}
+	struct FGravityRestore
+	{
+		TArray<TPair<TWeakObjectPtr<UPrimitiveComponent>, bool>> Flags;
+		TWeakObjectPtr<const UEMSPhysicsStreamingGuardComponent> Guard;
+		uint64 HoldGeneration = 0;
+		~FGravityRestore()
+		{
+			const UEMSPhysicsStreamingGuardComponent* CurrentGuard = Guard.Get();
+			if (!CurrentGuard || CurrentGuard->GetStreamingHoldGeneration() != HoldGeneration)
+			{
+				return;
+			}
+			for (const TPair<TWeakObjectPtr<UPrimitiveComponent>, bool>& Flag : Flags)
+			{
+				if (UPrimitiveComponent* Body = Flag.Key.Get())
+				{
+					Body->SetEnableGravity(Flag.Value);
+				}
+			}
+		}
+	} Restore;
+	if (const UEMSPhysicsStreamingGuardComponent* Guard = Actor->FindComponentByClass<UEMSPhysicsStreamingGuardComponent>())
+	{
+		Restore.Guard = Guard;
+		Restore.HoldGeneration = Guard->GetStreamingHoldGeneration();
+		for (UActorComponent* Component : Actor->GetComponents())
+		{
+			UPrimitiveComponent* Body = Cast<UPrimitiveComponent>(Component);
+			bool bGravity = false;
+			if (Body && Guard->GetGravityBeforeStreamingHold(Body, bGravity))
+			{
+				Restore.Flags.Emplace(Body, bool(Body->BodyInstance.bEnableGravity));
+				Body->SetEnableGravity(bGravity);
+			}
+		}
+	}
+	// User callbacks may destroy the owner and explicitly collect garbage.
+	TStrongObjectPtr<AActor> ActorScope(Actor);
+	FGameObjectSaveData Data;
+	EMSAddons::PrepareActorStructProperties(Actor);
+	EMSObject->SaveActorToBinary(Actor, Data);
+	return IsValid(Actor) && EMSAddons::PackActorSaveData(Data, OutBinary);
 }

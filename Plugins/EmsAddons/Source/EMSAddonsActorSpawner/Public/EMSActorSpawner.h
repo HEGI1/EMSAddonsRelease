@@ -193,9 +193,9 @@ private:
 	FEMSAddonResult LastRestoreResult;
 
 	FDelegateHandle ActorDestroyedHandle;
-	EEMSSpawnerDestructionContext ActiveDestructionContext = EEMSSpawnerDestructionContext::None;
 	AActor* ActiveDestructionActor = nullptr;
 	bool bRestoreFinished = true;
+	bool bInRestoreCallbacks = false;
 	bool bRestoreHadFailure = false;
 	bool bRestoreHadSkippedRecord = false;
 	bool bIsEndingPlay = false;

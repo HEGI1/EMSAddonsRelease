@@ -5,8 +5,8 @@ Use **EMS Instance Manager** to save gameplay changes to instanced meshes and pa
 ## Quick start
 
 1. Place **one EMS Instance Manager** in the persistent level.
-2. Change instances during gameplay: add, remove, move, set custom data, or use the nodes below.
-3. Save and load normally through EMS.
+2. Change instances during gameplay with Unreal's usual instance operations or the nodes below.
+3. Save and load with **Level** enabled on the EMS nodes.
 
 Instances are found automatically. To exclude some, add the `EMS.IgnoreInstances` tag to the actor or component.
 
@@ -21,7 +21,7 @@ Not supported: instances on runtime-spawned actors, Actor Foliage, Landscape Gra
 
 Use **Replace Instance** for permanent swaps, such as a tree becoming a stump. Pass the **Component**, **Instance Index**, and the replacement **Mesh**, with an optional **Transform Offset** and **Preserve Scale** (on by default).
 
-On success, use the returned **Replacement Component** and **Replacement Instance Index** from then on; the old index may now point to a different instance. Custom data and gameplay values move with the replacement.
+On success, use the returned **Replacement Component** and **Replacement Instance Index**. The original index may now identify a different instance. Custom data and gameplay values move with the replacement.
 
 ## Gameplay values
 
@@ -29,7 +29,6 @@ Store per-instance numbers, such as health or regrowth progress, with **Set Inst
 
 ## Good to know
 
-- Use one manager per world. It stays in the persistent level.
 - **Replace Instance** and gameplay-value writes can fail while EMS is saving or loading, or while the affected area is still restoring. Try again once restoration finishes.
 - Avoid giving unique gameplay values to instances that sit exactly on top of each other; they can't always be told apart.
 - If you substantially rearrange instances in a later game version, older saved changes to them may no longer apply.
@@ -48,8 +47,6 @@ Call these on **EMS Instance Manager**. To find it, use **Get EMS Instanced Sour
 | Check whether restoration finished, and how | **Is EMS Addon Restore Complete**, **Get EMS Addon Restore Result** |
 
 ## Tags
-
-The manager has no settings. Use tags instead:
 
 | Tag | Purpose |
 | --- | --- |

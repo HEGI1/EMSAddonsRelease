@@ -16,7 +16,9 @@ class APlayerController;
 class UEMSAsyncLoadGame;
 class UEMSAsyncSaveGame;
 class UEMSCheckpointSaveGame;
+class UEMSCustomSaveGame;
 class UEMSObject;
+class UEMSSaveSlotMetadata;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FEMSAutosaveEvent, FName, Reason);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FEMSCheckpointEvent, FEMSCheckpointRecord, Checkpoint);
@@ -269,8 +271,20 @@ public:
 	/** Completes a synchronous save reservation and emits the normal addon and EMS callbacks. Returns the validated save result. */
 	bool CompleteSynchronousAutosave(bool bSuccess, int32 SaveDataFlags);
 
+	/** Marks the reserved synchronous target as mutated immediately before EMS begins writing files to it. */
+	void MarkSynchronousAutosaveWriting();
+
 	/** Aborts a synchronous save reservation before any EMS files are written. */
 	void AbortSynchronousAutosave();
+
+	/** True when SaveDataFlags enables at least one EMS data group (Player or Level). */
+	static bool HasValidSaveDataFlags(int32 SaveDataFlags);
+
+	/** True when active level streaming or incomplete initial World Partition load blocks saving SaveDataFlags. */
+	bool IsStreamingSaveBlocked(int32 SaveDataFlags) const;
+
+	/** Detaches a reset checkpoint actor from any pending or in-flight activation so a finished save cannot re-commit it. */
+	void DisassociateCheckpointActor(AEMSCheckpoint* Checkpoint);
 
 	/**
 	 * True while an EMS Load Game Actors task that restores Mode's data is running.
@@ -280,15 +294,19 @@ public:
 	 */
 	static bool IsGameLoadActive(ESaveGameMode Mode = ESaveGameMode::MODE_All);
 
-	/** C++ helper used by checkpoint actors while checkpoint state is being restored. */
+	/** True while Load Last Checkpoint is travelling or running its EMS load. */
+	UFUNCTION(BlueprintPure, Category = "EMS Addons|Autosave")
 	bool IsCheckpointLoadInProgress() const
 	{
 		// A Load Save task is an ordinary EMS load for checkpoint actors, not a checkpoint load.
 		return bCheckpointLoadAfterTravel
 			|| PausedOperation == EEMSPausedOperation::LoadLastCheckpoint
 			|| CheckpointBeingLoaded.IsValid()
-			|| (ActiveLoadTask != nullptr && SaveBeingLoaded.IsEmpty());
+			|| ((ActiveLoadTask != nullptr || AdoptedLoadTask.IsValid()) && SaveBeingLoaded.IsEmpty());
 	}
+
+	/** True once this session has completed loading the current EMS user and slot. */
+	bool HasLoadedCurrentSlot() const;
 
 	/**
 	 * Claims the "place the player here" handoff from a finished checkpoint load.
@@ -331,32 +349,8 @@ protected:
 	 * Returns false when EMS refused the switch, for example because an EMS task is active, and for
 	 * ContinueSession into a name EMS reserves, such as a read-only backup.
 	 */
-	bool SwitchToSaveSlot(const FString& TargetSlot, EEMSSlotSwitch Switch, bool* bOutRemovedLevelData = nullptr);
-
-	/**
-	 * Copies the carried custom files (and, unless excluded, the checkpoint record) from SourceSlot into
-	 * TargetSlot with EMS Copy Save Slot, and removes carried files the source does not have, so the
-	 * target never keeps stale ones. A checkpoint save excludes the record: it writes its own after success.
-	 * A 1.1 record in a read-only EMS backup is upgraded in the target and names the backup's primary slot.
-	 * With EMS Auto Backup, the target's replaced files become their backups, as with any EMS write.
-	 */
-	bool CarryCustomFiles(const FString& SourceSlot, const FString& TargetSlot, bool bIncludeCheckpointRecord = true);
-
-	/**
-	 * When CurrentSlot is an EMS backup of TargetSlot, restores it onto TargetSlot (EMS Copy Save Slot,
-	 * which keeps the backup) before a save writes there. Otherwise EMS's auto backup would replace the
-	 * loaded backup with the slot's previous files. The carried files, checkpoint record and display metadata
-	 * are restored too, and slot files the backup has no copy of are removed. False when the restore failed;
-	 * nothing else to do is true.
-	 */
-	bool RestoreOwnBackupBeforeSave(const FString& CurrentSlot, const FString& TargetSlot);
-
-	/**
-	 * Clears the checkpoint record in Slot when it names Slot itself, i.e. Slot holds that checkpoint's save.
-	 * Called before a save overwrites Slot, so an interrupted overwrite never leaves a record pointing at
-	 * partly written data. Returns false only when the clear could not be written.
-	 */
-	bool InvalidateCheckpointStoredIn(const FString& Slot, bool bRefreshActors);
+	bool SwitchToSaveSlot(const FString& TargetSlot, EEMSSlotSwitch Switch, bool* bOutRemovedLevelData = nullptr,
+		bool bBackUpLevel = true);
 
 	void StartSave(
 		FName Reason,
@@ -365,9 +359,110 @@ protected:
 		const FEMSCheckpointRecord* CheckpointRecord,
 		AEMSCheckpoint* CheckpointActor,
 		const FText& DisplayName = FText(),
-		EEMSSaveSlotType SaveType = EEMSSaveSlotType::Autosave);
+		EEMSSaveSlotType SaveType = EEMSSaveSlotType::Autosave,
+		bool bBroadcastSyncFailure = true);
 
 private:
+	struct FPreparedCarriedFile
+	{
+		FString FileName;
+		TArray<uint8> Data;
+	};
+
+	struct FPreparedSaveTarget
+	{
+		FString PreviousSlot;
+		FString SaveUser;
+		FString SaveSlot;
+		bool bTargetWasUnavailable = false;
+		bool bRemovedTargetLevelData = false;
+	};
+
+	struct FExpectedActorsSavedEvent
+	{
+		FString SlotName;
+		FString UserName;
+		bool bIgnoreCheckpointClear = false;
+		bool bFailedAddonSave = false;
+		FString CheckpointPath = {};
+	};
+
+	struct FObservedDirectSave
+	{
+		TWeakObjectPtr<UEMSAsyncSaveGame> Task;
+		FExpectedActorsSavedEvent Result;
+		bool bFinishing = false;
+	};
+
+	struct FScopedSaveStateWriteBatch
+	{
+		UEMSAutosaveSubsystem& Owner;
+		explicit FScopedSaveStateWriteBatch(UEMSAutosaveSubsystem& InOwner)
+			: Owner(InOwner)
+		{
+			++Owner.SaveStateWriteBatchDepth;
+		}
+		~FScopedSaveStateWriteBatch()
+		{
+			--Owner.SaveStateWriteBatchDepth;
+			if (Owner.bSaveStateWritePending && Owner.SaveStateWriteBatchDepth == 0)
+			{
+				Owner.PersistSaveState();
+			}
+		}
+	};
+
+	/**
+	 * Copies the carried custom files (and, unless excluded, the checkpoint record) from SourceSlot into
+	 * TargetSlot, and removes carried files the source does not have. A checkpoint save excludes the
+	 * record: it writes its own after success. A 1.1 record in a read-only EMS backup is upgraded in
+	 * the target and names the backup's primary slot. PrepareSaveTarget backs up the old target files first.
+	 */
+	bool CarryCustomFiles(const FString& SourceSlot, const FString& TargetSlot, bool bIncludeCheckpointRecord,
+		const TArray<FString>& CarriedFiles, const TArray<FPreparedCarriedFile>& PreloadedFiles,
+		bool bRestoredOwnBackup);
+
+	/**
+	 * When CurrentSlot is an EMS backup of TargetSlot, restores it onto TargetSlot (EMS Copy Save Slot,
+	 * which keeps the backup) before a save writes there. Otherwise EMS's auto backup would replace the
+	 * loaded backup with the slot's previous files. The carried files, checkpoint record and display metadata
+	 * are restored too, and slot files the backup has no copy of are removed. False when the restore failed;
+	 * nothing else to do is true.
+	 */
+	bool RestoreOwnBackupBeforeSave(const FString& CurrentSlot, const FString& TargetSlot,
+		bool& bOutRestored);
+
+	/**
+	 * Clears the checkpoint record in Slot when it names Slot itself, i.e. Slot holds that checkpoint's save.
+	 * Called before a save overwrites Slot, so an interrupted overwrite never leaves a record pointing at
+	 * partly written data. Backs up the record first when EMS Auto Backup is enabled unless bSkipBackup is set.
+	 * Returns false when the backup or clear could not be completed.
+	 */
+	bool InvalidateCheckpointStoredIn(const FString& Slot, bool bRefreshActors, bool bMarkUnavailable = false,
+		bool bSkipBackup = false);
+
+	/** Unified target preparation shared by async and synchronous addon saves. */
+	bool PrepareSaveTarget(const FString& PreviousSlot, const FString& TargetSlot, bool bIncludeCheckpointRecord,
+		bool bRefreshCheckpointActors, EEMSSlotSwitch SlotSwitch, FPreparedSaveTarget& OutPrepared, FString& OutErrorMessage);
+
+	/** Backs up a valid existing save file to its EMS backup path before replacing or deleting it. */
+	static bool BackUpSaveFileForReplacement(const FString& SavePath);
+
+	/** Backs up TargetSlot's existing Level data before a streaming-session switch removes it. */
+	bool BackUpStreamingLevelForSwitch(UEMSObject& EMS, const FString& TargetSlot, const FString& SourceSlot,
+		bool bTargetWasUnavailable, int32 SaveDataFlags) const;
+
+	/** Deletes a slot-bound custom save file without reading it or touching its EMS backup. */
+	static bool DeleteCustomSaveFile(UEMSObject& EMS, const FString& Slot, const FString& File);
+
+	/** Saves a slot-bound custom object without updating SlotInfo (preserving timestamps and Slot_bak0). */
+	static bool SaveCustomWithoutSlotInfoStamp(UEMSObject& EMS, UEMSCustomSaveGame* Save);
+
+	/** Reads and verifies a slot's EMSSlotMetadata directly from disk, bypassing stale custom-save cache entries. */
+	static const UEMSSaveSlotMetadata* ReadSlotMetadata(UEMSObject& EMS, const FString& Slot);
+
+	/** True when Mode writes every EMS save group configured in SaveDataFlags. */
+	bool CoversAddonSaveData(ESaveGameMode Mode) const;
 	UPROPERTY(Transient)
 	TObjectPtr<UEMSAsyncSaveGame> ActiveSaveTask;
 
@@ -394,7 +489,10 @@ private:
 	/** The current slot before the active save switched away from it. A save that fails returns to it. */
 	FString ActivePreviousSlot;
 	FString CheckpointLoadSlot;
-	FString AddonSaveSlotAwaitingActorsSaved;
+	FString CheckpointLoadUser;
+	/** LIFO stack of addon save completions awaiting EMS's matching OnActorsSaved broadcast. */
+	TArray<FExpectedActorsSavedEvent> ExpectedActorsSavedEvents;
+	TArray<FObservedDirectSave, TInlineAllocator<2>> ObservedDirectSaves;
 	FEMSCheckpointRecord ActiveCheckpoint;
 	FEMSAutosavePendingRequest PendingRequest;
 
@@ -410,13 +508,6 @@ private:
 	bool bActiveRequestIsCheckpoint = false;
 	bool bCheckpointLoadAfterTravel = false;
 	bool bIsShuttingDown = false;
-	bool bIgnoreNextSuccessfulActorsSaved = false;
-	/**
-	 * EMS reported the active save as successful, but the addon could not complete it (slot info,
-	 * label or checkpoint record). EMS broadcasts On Actors Saved with success right after; for the
-	 * addon that save failed, so it must not end the recovery journal or count as a save.
-	 */
-	bool bNextActorsSavedIsFailedAddonSave = false;
 
 	/**
 	 * Paused-world handling. EMS streaming tasks advance on world timers, which stop while the game is paused,
@@ -450,6 +541,7 @@ private:
 
 	/** Slot that Load Save is loading, until its load finishes. */
 	FString SaveBeingLoaded;
+	FString SaveLoadUser;
 	/** Level the loading slot was saved in, as EMS names it. */
 	FName SaveLoadLevel;
 	/** A load the game itself started on arrival, which Load Save reports the result of. */
@@ -479,6 +571,7 @@ private:
 	/** Process that wrote the journal, so a second running instance never recovers a save still in progress. */
 	UPROPERTY(config)
 	int32 InterruptedSaveProcessId = 0;
+
 	/** True while a different running instance of this executable owns the journal. */
 	bool IsSaveJournalOwnedByAnotherProcess() const;
 
@@ -486,11 +579,19 @@ private:
 	void PersistSaveState();
 	int32 SaveStateWriteBatchDepth = 0;
 	bool bSaveStateWritePending = false;
+	int32 DeferPendingSaveStartDepth = 0;
 
 	/** The EMS user and profile whose progress this session has loaded or written. */
 	FString SessionProgressUser;
 	FString SessionProgressProfile;
+	/** The EMS user and slot whose saved state this session has completed loading. */
+	FString SessionLoadedUser;
+	FString SessionLoadedSlot;
 	void MarkSessionProgressCurrent();
+	void MarkSessionProgress(const FString& Slot, const FString& User);
+	void MarkCurrentSlotLoaded();
+	UEMSObject* GetEMSObject() const;
+	void ReleaseAdoptedLoadTask();
 	/** True when an automatic trigger would write over saved progress this session never loaded. */
 	bool WouldOverwriteUnloadedProgress();
 	double MapLoadAutosaveWaitStartSeconds = -1.0;
@@ -501,9 +602,10 @@ private:
 	/** Idle cleanup clears only this process's journal; verified recovery or a superseding save may clear a foreign one. */
 	void ClearSaveJournal(bool bAllowForeignOwner = false);
 	/** Clears a journal left by a cut-off save once a successful EMS save of all addon data rewrote its slot. */
-	void ClearJournalCompletedBy(const FString& SavedSlot, ESaveGameMode Mode);
-	/** Makes SlotBeforeTravelLoad current again when a load never started in the old world (failed travel, or no load task). */
-	void ReturnFromFailedTravel(const FString& LoadingSlot);
+	void ClearJournalCompletedBy(const FExpectedActorsSavedEvent& Save, ESaveGameMode Mode);
+	static bool IsCurrentSaveContext(const UEMSObject* EMS, const FString& Slot, const FString& User);
+	/** Returns to the previous slot if the load failed to start and the EMS user and slot still match. */
+	void ReturnFromFailedTravel(const FString& LoadingSlot, const FString& LoadingUser);
 	void HandleTravelFailure(UWorld* World, ETravelFailure::Type FailureType, const FString& ErrorString);
 
 	bool QueueRequest(
@@ -529,7 +631,9 @@ private:
 	/** True for a persisted exclusion of the current EMS user, except the target of the save still running. */
 	bool IsSlotUnavailable(const FString& SlotName) const;
 	void SetSlotUnavailable(const FString& SlotName, bool bUnavailable);
-	bool PreflightCarriedCustomFiles(const FString& SourceSlot, const FString& TargetSlot, bool bIncludeCheckpointRecord) const;
+	void SetSlotUnavailableForUser(const FString& UserName, const FString& SlotName, bool bUnavailable);
+	bool PreflightCarriedCustomFiles(const FString& SourceSlot, const FString& TargetSlot,
+		const TArray<FString>& CarriedFiles, TArray<FPreparedCarriedFile>& OutFiles) const;
 	/** Resolves a generated ID to the original spelling of an existing slot, for pre-lowercase saves. */
 	FString ResolveSaveSlotTarget(const FString& SlotName) const;
 	/** True when EMS treats the current Save User as a read-only backup. */
@@ -567,8 +671,10 @@ private:
 	 * Only for a reported failure: a save whose result is unknown may be complete.
 	 * Same return value as ReturnToPreviousSlot.
 	 */
-	bool ReturnAndDiscardFailedSave(const FString& PreviousSlot, const FString& FailedSlot);
+	bool ReturnAndDiscardFailedSave(const FString& PreviousSlot, const FString& FailedSlot,
+		EEMSSlotSwitch Switch = EEMSSlotSwitch::Return);
 	void CancelPendingRequest(const FString& Message, bool bBroadcastFailure);
+	bool IsProgressLoadActive() const;
 	void CancelPendingRequestAfterEMSLoad();
 	void RefreshCheckpointActorsFromSaveData();
 	TArray<FString> GetCarriedCustomFiles(bool bIncludeCheckpointRecord = true) const;
@@ -579,19 +685,22 @@ private:
 	 * Rewrites a 1.1 checkpoint record in Slot as a version 2 record naming HolderSlot (Slot when empty),
 	 * before it is carried elsewhere.
 	 */
-	bool UpgradeLegacyCheckpointRecord(const FString& Slot, const FString& HolderSlot = FString());
+	bool UpgradeLegacyCheckpointRecord(const FString& Slot, const FString& HolderSlot = FString(), bool* bOutUpgraded = nullptr);
 
 	/**
 	 * A game's own EMS save that wrote the slot holding a checkpoint replaced that checkpoint's
 	 * data. The record is cleared, as in 1.1. Addon saves clear it before they write.
 	 */
-	void ClearCheckpointOverwrittenBy(const FString& SavedSlot);
+	void ClearCheckpointOverwrittenBy(const UEMSObject& EMS, const FExpectedActorsSavedEvent& Save);
+	FString FindOwnedCheckpointPath(const UEMSObject& EMS, const FString& Slot);
+	bool BackUpCheckpointForReplacement(const FString& Slot, const FString& Path);
 	UEMSCheckpointSaveGame* ResolveCheckpointSave(const FString& SaveSlot = FString());
 	FEMSCheckpointRecord GetCheckpointForSlot(const FString& SaveSlot);
 	void PrepareCheckpointActorForLoad();
 	void RefreshCheckpointActorAfterLoad(bool bLoadSucceeded);
-	void BeginCheckpointLoad();
-	void FailCheckpointLoad(const FString& Message);
+	void ClearCheckpointPlayerPlacement();
+	void BeginCheckpointLoad(bool bBroadcastSyncFailure = true);
+	void FailCheckpointLoad(const FString& Message, bool bBroadcastFailure = true);
 	void ConfigureWorldTimers(UWorld* World);
 	void BeginSaveLoad(UWorld* LoadedWorld);
 	/** Reports the result of the one EMS load already running on arrival, when it loads the configured data. */
@@ -627,6 +736,8 @@ private:
 	/** Observes every normal EMS Save Game Actors completion. */
 	UFUNCTION()
 	void HandleEMSActorsSaved(ESaveGameMode Mode, bool bSuccess);
+	void ObserveDirectEMSSaves(UWorld* World, ELevelTick TickType, float DeltaSeconds);
+	FExpectedActorsSavedEvent TakeCompletedDirectSave(ESaveGameMode Mode);
 
 	void HandlePostLoadMap(UWorld* LoadedWorld);
 	void HandleWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources);

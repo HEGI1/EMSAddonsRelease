@@ -1,12 +1,10 @@
 # Easy Multi Save Addons
 
-**Current Version: 1.4.0**
+**Current Version: 1.4.2**
 
-**Easy Multi Save Addons** add ready-made save workflows to Easy Multi Save (EMS) for cases that would otherwise need project-specific Blueprint logic. Each addon uses the normal EMS save system: set it up once, then save and load through EMS as usual.
+**Easy Multi Save Addons** adds autosaves, checkpoints, and support for streamed actors and other gameplay state to Easy Multi Save (EMS). Pick an addon below and follow its quick start.
 
 ## Addons
-
-Pick the addon that matches your problem. Each one links to a short guide.
 
 | Addon | Use it for | Start with |
 | --- | --- | --- |
@@ -17,14 +15,14 @@ Pick the addon that matches your problem. Each one links to a short guide.
 | [Geometry Collection](Docs/GEOMETRY_COLLECTION.md) | Fractured Chaos Geometry Collections. | Use an **EMS Geometry Collection Actor**. |
 | [Level Sequence](Docs/LEVEL_SEQUENCE.md) | Level Sequence playback position and state. | Use an **EMS Level Sequence Actor**. |
 | [Instanced Meshes and Foliage](Docs/INSTANCED_MESHES_AND_FOLIAGE.md) | Removed, moved, or replaced ISM/HISM instances and painted foliage. | Place one **EMS Instance Manager** in the persistent level. |
-| [Physics Streaming Guard](Docs/PHYSICS_STREAMING_GUARD.md) | Stopping players, characters and physics actors from falling through ground that hasn't streamed in. | Automatic for players and AI characters; add an **EMS Physics Streaming Guard** component to physics actors. |
+| [Physics Streaming Guard](Docs/PHYSICS_STREAMING_GUARD.md) | Stopping players, characters and physics actors from falling through ground that hasn't streamed in. | Automatic for supported player pawns and AI characters. Add an **EMS Physics Streaming Guard** component to other physics actors. |
 
 **Physics Streaming Guard** is a gameplay safeguard; it does not save anything itself.
 
 ## Requirements
 
 - Unreal Engine 5.8
-- Easy Multi Save **1.87**. EMS Addons always requires the latest Easy Multi Save release, so update EMS whenever you update the addons. With an older EMS the build stops with a message naming the required version.
+- Easy Multi Save **1.87** or newer, built for Unreal Engine 5.8.
 - Unreal's **Geometry Collection** plugin (enabled automatically)
 
 ## Installation
@@ -38,7 +36,7 @@ Pick the addon that matches your problem. Each one links to a short guide.
 
 2. In **Edit → Plugins**, enable **Easy Multi Save** and **Easy Multi Save Addons**, then restart the editor if asked.
 
-**Working from this repository:** copy your licensed EMS into `Plugins/EasyMultiSave/` and open `EMSAddonsDev.uproject`. Unreal offers to build the modules; if it doesn't, regenerate project files and build the editor target.
+For the example project, install your licensed copy of EMS in `Plugins/EasyMultiSave/` and open `EMSAddonsDev.uproject`. Build the editor target if Unreal asks for missing modules.
 
 ## Version history
 

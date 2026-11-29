@@ -1,6 +1,7 @@
 //Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
 #include "EMSAutosaveSubsystem.h"
 
+#include "EMSAddonsAuthority.h"
 #include "EMSAutosaveSettings.h"
 #include "Engine/World.h"
 #include "TimerManager.h"
@@ -29,7 +30,7 @@ void UEMSAutosaveSubsystem::SetPeriodicAutosaveInterval(const float IntervalSeco
 	PeriodicIntervalOverride = FMath::Max(0.0f, IntervalSeconds);
 
 	UWorld* World = GetWorld();
-	if (!World || !World->IsGameWorld() || World->bIsTearingDown)
+	if (!World || !World->IsGameWorld() || World->bIsTearingDown || !EMSAddons::HasPersistenceAuthority(World->GetNetMode()))
 	{
 		return;
 	}

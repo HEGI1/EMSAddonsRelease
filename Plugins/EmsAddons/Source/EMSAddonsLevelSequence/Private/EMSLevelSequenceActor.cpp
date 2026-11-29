@@ -1,4 +1,4 @@
-﻿//Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
+//Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
 #include "EMSLevelSequenceActor.h"
 
 #include "Components/BillboardComponent.h"
@@ -70,23 +70,37 @@ void AEMSLevelSequenceActor::BeginPlay()
 	RuntimeCompletedLoops = 0;
 	LastObservedNativeLoopCount = 0;
 
-	InitializeAutoPlayGateForBeginPlay();
+	const bool bHasAuthority =
+		EMSAddons::HasPersistenceAuthority(this, GetLevelSequenceNetMode());
+	if (bHasAuthority)
+	{
+		InitializeAutoPlayGateForBeginPlay();
+	}
 
 	Super::BeginPlay();
 
 	BindSequencePlayerDelegates();
-	BindEMSCompletionDelegates();
-	ScheduleInitialAutoPlay();
+	if (bHasAuthority)
+	{
+		BindEMSCompletionDelegates();
+		ScheduleInitialAutoPlay();
+	}
 }
 
 void AEMSLevelSequenceActor::InitializeAutoPlayGateForBeginPlay()
 {
-	bAuthoredAutoPlay = PlaybackSettings.bAutoPlay;
+	if (!bAutoPlaySuppressed)
+	{
+		bAuthoredAutoPlay = PlaybackSettings.bAutoPlay;
+	}
 	PlaybackSettings.bAutoPlay = false;
 	bAutoPlaySuppressed = true;
-	bInitialAutoPlayDecisionPending = true;
-	bInitialAutoPlayDecisionFinal = false;
-	InitialAutoPlayWaitStartSeconds = GetDeferralClockSeconds();
+	if (!bRestoreRequested)
+	{
+		bInitialAutoPlayDecisionPending = true;
+		bInitialAutoPlayDecisionFinal = false;
+		InitialAutoPlayWaitStartSeconds = GetDeferralClockSeconds();
+	}
 }
 
 double AEMSLevelSequenceActor::GetDeferralClockSeconds() const
@@ -150,8 +164,15 @@ void AEMSLevelSequenceActor::PlayLooping(const int32 NumLoops)
 	RuntimeRequestedLoopCount = FMath::Max(-1, NumLoops);
 	RuntimeCompletedLoops = 0;
 	BindSequencePlayerDelegates();
-	const UEMSLevelSequencePlayer* EMSPlayer = Cast<UEMSLevelSequencePlayer>(Player);
+	UEMSLevelSequencePlayer* EMSPlayer = Cast<UEMSLevelSequencePlayer>(Player);
 	LastObservedNativeLoopCount = EMSPlayer ? EMSPlayer->GetCompletedLoopCount() : 0;
+	if (EMSPlayer)
+	{
+		// UMovieSceneSequencePlayer::PlayLooping preserves bReversePlayback; reset to forward
+		// so PlayLooping matches its documented forward-playback behavior.
+		EMSPlayer->RestorePlaybackDirection(false);
+	}
+	Player->SetPlayRate(FMath::Abs(Player->GetPlayRate()));
 	// Play/Pause delegates can be deferred by sequence evaluation. Keep the run
 	// active until Stop/Finished instead of relying on a timely pause callback.
 	bRuntimePlaybackActive = true;
@@ -255,7 +276,7 @@ bool AEMSLevelSequenceActor::CaptureLevelSequenceState()
 	CapturedState.SetTickResolution(CurrentTime.Rate);
 	CapturedState.PlayRate = Player->GetPlayRate();
 	CapturedState.bReversePlayback =
-		Player->IsReversed() || CapturedState.PlayRate < 0.0f;
+		Player->IsReversed() != (CapturedState.PlayRate < 0.0f);
 	CapturedState.RequestedLoopCount = FMath::Max(-1, RuntimeRequestedLoopCount);
 	CapturedState.CompletedLoops = FMath::Max(0, RuntimeCompletedLoops);
 	CapturedState.SequenceAsset = FSoftObjectPath(GetSequence());
@@ -378,6 +399,27 @@ bool AEMSLevelSequenceActor::AreRootPossessableBindingsReady() const
 	{
 		const FMovieScenePossessable& Possessable =
 			MovieScene->GetPossessable(Index);
+
+		// Child possessables owned by a Spawnable (e.g. a Spawnable camera's
+		// CameraComponent) have no bound object until playback spawns that actor.
+		bool bOwnedBySpawnable = false;
+		FGuid ParentGuid = Possessable.GetParent();
+		for (int32 Depth = 0; ParentGuid.IsValid() && Depth < 64; ++Depth)
+		{
+			if (MovieScene->FindSpawnable(ParentGuid) != nullptr)
+			{
+				bOwnedBySpawnable = true;
+				break;
+			}
+			const FMovieScenePossessable* ParentPossessable =
+				MovieScene->FindPossessable(ParentGuid);
+			ParentGuid = ParentPossessable ? ParentPossessable->GetParent() : FGuid();
+		}
+		if (bOwnedBySpawnable)
+		{
+			continue;
+		}
+
 		const FMovieSceneObjectBindingID BindingId(
 			UE::MovieScene::FFixedObjectBindingID(
 				Possessable.GetGuid(),
@@ -554,10 +596,36 @@ bool AEMSLevelSequenceActor::ApplyPersistedState(FText& OutReason)
 	PlaybackParams.bHasJumped =
 		UpdateMethod == EUpdatePositionMethod::Jump;
 	Player->SetPlaybackPosition(PlaybackParams);
+	const FFrameTime ExpectedTime = Player->GetCurrentTime().Time;
+
+	const auto PauseAtRestoredTime = [Player, &PlaybackParams, ExpectedTime](
+		const int32 LoopCount,
+		const bool bReverse)
+	{
+		Player->PlayLooping(LoopCount);
+		if (bReverse != Player->IsReversed())
+		{
+			Player->ChangePlaybackDirection();
+		}
+		Player->Pause();
+		// PlayInternal wraps a cursor already sitting at LastValidTime (forward) or
+		// StartTime (reverse) to the opposite end. Restore the exact saved cursor.
+		if (Player->GetCurrentTime().Time != ExpectedTime)
+		{
+			Player->SetPlaybackPosition(PlaybackParams);
+		}
+	};
 
 	if (PersistedState.PlaybackStatus == EEMSLevelSequencePlaybackStatus::Finished)
 	{
-		Player->StopAtCurrentTime();
+		if (PlaybackSettings.bPauseAtEnd)
+		{
+			PauseAtRestoredTime(0, PersistedState.bReversePlayback);
+		}
+		else
+		{
+			Player->StopAtCurrentTime();
+		}
 		bRuntimeFinished = true;
 	}
 	else if (
@@ -579,12 +647,7 @@ bool AEMSLevelSequenceActor::ApplyPersistedState(FText& OutReason)
 		|| PersistedState.PlaybackStatus
 			== EEMSLevelSequencePlaybackStatus::Playing)
 	{
-		Player->PlayLooping(RemainingLoopCount);
-		if (PersistedState.bReversePlayback != Player->IsReversed())
-		{
-			Player->ChangePlaybackDirection();
-		}
-		Player->Pause();
+		PauseAtRestoredTime(RemainingLoopCount, PersistedState.bReversePlayback);
 		bRuntimeFinished = false;
 	}
 	else

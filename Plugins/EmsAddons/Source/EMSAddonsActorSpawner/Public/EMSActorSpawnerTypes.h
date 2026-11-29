@@ -10,7 +10,7 @@ struct EMSADDONSACTORSPAWNER_API FEMSSpawnedActorId
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EMS Addons|Actor Spawner")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, SaveGame, Category = "EMS Addons|Actor Spawner")
 	FGuid Guid;
 
 	FEMSSpawnedActorId() = default;

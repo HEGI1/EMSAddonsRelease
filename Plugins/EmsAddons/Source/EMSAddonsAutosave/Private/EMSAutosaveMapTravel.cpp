@@ -7,35 +7,18 @@
 #include "EMSAutosaveSubsystem.h"
 #include "EMSMisc.h"
 #include "EMSObject.h"
+#include "EMSPluginSettings.h"
 #include "EMSTypes.h"
 
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
+#include "Misc/PackageName.h"
 #include "UObject/UObjectGlobals.h"
 
 namespace
 {
 	const FName MapLeaveAutosaveReason(TEXT("MapLeave"));
-
-	bool IsStreamingSaveBlocked(UEMSObject* EMS, const int32 SaveDataFlags)
-	{
-		if (!EMS || !EMSFLAG::IsLevel(SaveDataFlags) || !EMS->HasAnyLevelStreaming())
-		{
-			return false;
-		}
-
-		const bool bWorldPartitionBlocked =
-			EMS->AutoSaveLoadWorldPartition()
-			&& !EMS->WorldPartitionLoadComplete()
-			&& !UEMSObject::SkipInitialWorldPartitionLoad();
-
-		const bool bStreamingBlocked =
-			!EMS->AutoSaveLoadWorldPartition()
-			&& EMS->IsLevelStreaming();
-
-		return bWorldPartitionBlocked || bStreamingBlocked;
-	}
 
 	void LogSkip(const FString& MapName, const TCHAR* Reason)
 	{
@@ -45,6 +28,62 @@ namespace
 			TEXT("Autosave When Leaving Map skipped before travelling to %s: %s"),
 			*MapName,
 			Reason);
+	}
+}
+
+FString EMSAutosaveMapTravel::ResolveLevelPackage(const FString& SavedLevel)
+{
+	const TMap<FString, FString>& Redirects = UEMSPluginSettings::Get()->LevelRedirects;
+	if (const FString* Exact = Redirects.Find(SavedLevel); Exact && !Exact->IsEmpty())
+	{
+		return FPackageName::ObjectPathToPackageName(*Exact);
+	}
+
+	const FString SavedPackage = FPackageName::ObjectPathToPackageName(SavedLevel);
+	const bool bShortName = FPackageName::IsShortPackageName(SavedPackage);
+	FString Target;
+	for (const TPair<FString, FString>& Redirect : Redirects)
+	{
+		if (Redirect.Value.IsEmpty())
+		{
+			continue;
+		}
+		const FString SourcePackage = FPackageName::ObjectPathToPackageName(Redirect.Key);
+		const FString SourceName = bShortName ? FPackageName::GetShortName(SourcePackage) : SourcePackage;
+		if (!SourceName.Equals(SavedPackage, ESearchCase::IgnoreCase))
+		{
+			continue;
+		}
+		const FString TargetPackage = FPackageName::ObjectPathToPackageName(Redirect.Value);
+		if (!Target.IsEmpty() && !Target.Equals(TargetPackage, ESearchCase::IgnoreCase))
+		{
+			return FString();
+		}
+		Target = TargetPackage;
+	}
+	return Target.IsEmpty() ? SavedPackage : Target;
+}
+
+void EMSAutosaveMapTravel::NormalizeReverseLevelRedirects()
+{
+	UEMSPluginSettings* Settings = GetMutableDefault<UEMSPluginSettings>();
+	for (const TPair<FString, FString>& Redirect : Settings->LevelRedirects)
+	{
+		const FString OldPackage = FPackageName::ObjectPathToPackageName(Redirect.Key);
+		const FString NewPackage = FPackageName::ObjectPathToPackageName(Redirect.Value);
+		if (OldPackage.IsEmpty() || NewPackage.IsEmpty()
+			|| (OldPackage == Redirect.Key && NewPackage == Redirect.Value))
+		{
+			continue;
+		}
+
+		// EMS looks up the world by package and actors by short map name. Keep the
+		// existing reverse choice when there is a package entry for this destination.
+		FString& OldName = Settings->ReverseLevelRedirects.FindOrAdd(NewPackage, OldPackage);
+		OldName = FPackageName::ObjectPathToPackageName(OldName);
+		FString& OldShortName = Settings->ReverseShortLevelRedirects.FindOrAdd(
+			FPackageName::GetShortName(NewPackage), FPackageName::GetShortName(OldName));
+		OldShortName = FPackageName::ObjectPathToPackageName(OldShortName);
 	}
 }
 
@@ -118,7 +157,7 @@ void EMSAutosaveMapTravel::HandlePreLoadMap(const FWorldContext& WorldContext, c
 		return;
 	}
 
-	if (SaveDataFlags <= 0)
+	if (!UEMSAutosaveSubsystem::HasValidSaveDataFlags(SaveDataFlags))
 	{
 		LogSkip(MapName, TEXT("no EMS save data groups are enabled."));
 		return;
@@ -130,7 +169,7 @@ void EMSAutosaveMapTravel::HandlePreLoadMap(const FWorldContext& WorldContext, c
 		return;
 	}
 
-	if (IsStreamingSaveBlocked(EMS, SaveDataFlags))
+	if (Autosave->IsStreamingSaveBlocked(SaveDataFlags))
 	{
 		LogSkip(MapName, TEXT("level streaming is not ready for a complete save."));
 		return;
@@ -160,7 +199,7 @@ void EMSAutosaveMapTravel::HandlePreLoadMap(const FWorldContext& WorldContext, c
 		&& EMS->GetCurrentSaveUserName().Equals(CurrentUser, ESearchCase::IgnoreCase)
 		&& EMS->GetCurrentSaveGameName().Equals(SaveSlot, ESearchCase::IgnoreCase)
 		&& !EMS->IsAsyncTaskActive(false)
-		&& !IsStreamingSaveBlocked(EMS, SaveDataFlags);
+		&& !Autosave->IsStreamingSaveBlocked(SaveDataFlags);
 	if (!bStillValid)
 	{
 		Autosave->AbortSynchronousAutosave();
@@ -168,8 +207,8 @@ void EMSAutosaveMapTravel::HandlePreLoadMap(const FWorldContext& WorldContext, c
 		return;
 	}
 
-	// Mirror UEMSAsyncSaveGame's normal save path, but finish it synchronously
-	// before LoadMap can begin tearing down the outgoing world.
+	// Mirror UEMSAsyncSaveGame's normal save path before the outgoing world is torn down.
+	Autosave->MarkSynchronousAutosaveWriting();
 	EMS->SaveSlotInfoObject(SaveSlot, true);
 	EMS->PrepareLoadAndSaveActors(
 		SaveDataFlags,

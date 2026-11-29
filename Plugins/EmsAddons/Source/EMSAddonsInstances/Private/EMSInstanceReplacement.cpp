@@ -2,6 +2,7 @@
 #include "EMSInstanceManager.h"
 
 #include "Components/InstancedStaticMeshComponent.h"
+#include "EMSAddonsInstances.h"
 #include "Engine/StaticMesh.h"
 
 bool AEMSInstanceManager::ReplaceInstanceWithSettings(
@@ -17,13 +18,22 @@ bool AEMSInstanceManager::ReplaceInstanceWithSettings(
 	UStaticMesh* ReplacementMesh = Replacement.Mesh.Get();
 	if (!ReplacementMesh
 		|| !Replacement.TransformOffset.IsValid()
-		|| IsPersistenceOperationInProgress()
 		|| !CanMutateInstanceState()
 		|| !IsValid(Component)
 		|| !Component->GetStaticMesh()
 		|| InstanceIndex < 0
 		|| InstanceIndex >= Component->GetInstanceCount())
 	{
+		return false;
+	}
+	if (IsPersistenceOperationInProgress())
+	{
+		UE_LOG(
+			LogEMSAddonsInstances,
+			Warning,
+			TEXT("Rejected ReplaceInstance while an EMS level save or load is active. Retry after it completes. Manager=%s Component=%s"),
+			*GetPathName(),
+			*Component->GetPathName());
 		return false;
 	}
 

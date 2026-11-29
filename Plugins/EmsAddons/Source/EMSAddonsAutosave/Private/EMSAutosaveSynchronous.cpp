@@ -1,6 +1,7 @@
 //Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
 #include "EMSAutosaveSubsystem.h"
 
+#include "EMSInfoSaveGame.h"
 #include "EMSMisc.h"
 #include "EMSObject.h"
 #include "HAL/PlatformTime.h"
@@ -43,48 +44,36 @@ bool UEMSAutosaveSubsystem::BeginSynchronousAutosave(
 	if (!EMS
 		|| TargetSlot.IsEmpty()
 		|| !EMS->GetCurrentSaveGameName().Equals(CurrentSlot, ESearchCase::IgnoreCase)
-		|| !CanWriteAddonSave(TargetSlot, TEXT("Autosave"))
-		|| !PreflightCarriedCustomFiles(CurrentSlot, TargetSlot, true))
+		|| !CanWriteAddonSave(TargetSlot, TEXT("Autosave")))
 	{
 		return false;
 	}
-	// Carrying custom files is already a write to the snapshot, even if the map-leave
-	// callback later cancels before EMS writes actors. Protect it across restarts too.
-	SetSlotUnavailable(TargetSlot, true);
-	if (!RestoreOwnBackupBeforeSave(CurrentSlot, TargetSlot))
-	{
-		return false;
-	}
-	if (!InvalidateCheckpointStoredIn(TargetSlot, true))
-	{
-		return false;
-	}
-	if (!CarryCustomFiles(CurrentSlot, TargetSlot))
-	{
-		return false;
-	}
-	BeginSaveJournal(TargetSlot, CurrentSlot);
+
 	// The outgoing world ends right after this save, so its streaming memory does not matter
 	// and the target keeps its old save until EMS overwrites it.
-	if (!SwitchToSaveSlot(TargetSlot, EEMSSlotSwitch::LeaveWorld))
+	FPreparedSaveTarget Prepared;
+	FString PrepError;
+	if (!PrepareSaveTarget(CurrentSlot, TargetSlot, true, true, EEMSSlotSwitch::LeaveWorld, Prepared, PrepError))
 	{
-		ClearSaveJournal();
+		if (!PrepError.IsEmpty())
+		{
+			LogMessage(PrepError, true);
+		}
 		return false;
 	}
-	const FString SaveSlot = EMS->GetCurrentSaveGameName();
+	const FString& SaveSlot = Prepared.SaveSlot;
 
 	// Reserve before exposing the start callback. RequestAutosave may be called by
 	// a listener, but TryStartPendingSave then sees bSaveActive and only queues it.
 	bSaveActive = true;
 	bSaveTargetInFlight = true;
-	bNextActorsSavedIsFailedAddonSave = false;
 	ActiveReason = Reason;
 	ActiveDisplayName = AutosaveDisplayName;
 	ActiveSaveType = EEMSSaveSlotType::Autosave;
 	ActiveSaveSlot = SaveSlot;
-	ActiveSaveUser = EMS->GetCurrentSaveUserName();
+	ActiveSaveUser = Prepared.SaveUser;
 	ActiveSlotInfoWriteStartSeconds = FPlatformTime::Seconds();
-	ActivePreviousSlot = CurrentSlot;
+	ActivePreviousSlot = Prepared.PreviousSlot;
 	bActiveRequestIsCheckpoint = false;
 	ActiveCheckpoint = FEMSCheckpointRecord();
 	ActiveCheckpointActor.Reset();
@@ -109,6 +98,15 @@ bool UEMSAutosaveSubsystem::BeginSynchronousAutosave(
 	return false;
 }
 
+void UEMSAutosaveSubsystem::MarkSynchronousAutosaveWriting()
+{
+	if (bSaveActive && !ActiveSaveTask
+		&& IsCurrentSaveContext(UEMSObject::Get(this), ActiveSaveSlot, ActiveSaveUser))
+	{
+		SetSlotUnavailable(ActiveSaveSlot, true);
+	}
+}
+
 bool UEMSAutosaveSubsystem::CompleteSynchronousAutosave(
 	bool bSuccess,
 	const int32 SaveDataFlags)
@@ -120,26 +118,46 @@ bool UEMSAutosaveSubsystem::CompleteSynchronousAutosave(
 
 	const FName CompletedReason = ActiveReason;
 	const FString CompletedSlot = ActiveSaveSlot;
-	AddonSaveSlotAwaitingActorsSaved = CompletedSlot;
+	const FString CompletedUser = ActiveSaveUser;
 	const UEMSObject* CurrentEMS = UEMSObject::Get(this);
-	bSuccess = bSuccess && CurrentEMS
-		&& CurrentEMS->GetCurrentSaveUserName().Equals(ActiveSaveUser, ESearchCase::IgnoreCase)
-		&& CurrentEMS->GetCurrentSaveGameName().Equals(CompletedSlot, ESearchCase::IgnoreCase)
+	bSuccess = bSuccess && IsCurrentSaveContext(CurrentEMS, CompletedSlot, CompletedUser)
 		&& HasWrittenActiveSlotInfo();
 	if (bSuccess)
 	{
 		bSuccess = WriteSaveSlotMetadata(CompletedSlot, ActiveDisplayName, ActiveSaveType, true);
 	}
-	const bool bClearJournal = bSuccess || ReturnAndDiscardFailedSave(ActivePreviousSlot, CompletedSlot);
+	if (!bSuccess)
+	{
+		bSaveTargetInFlight = false;
+		if (CurrentEMS && CurrentEMS->GetCurrentSaveUserName().Equals(CompletedUser, ESearchCase::IgnoreCase))
+		{
+			// CompleteSynchronousAutosave runs after EMS attempted to write files into CompletedSlot.
+			// Ensure the slot is excluded even when a direct caller omitted MarkSynchronousAutosaveWriting().
+			SetSlotUnavailable(CompletedSlot, true);
+		}
+	}
+	const bool bClearJournal = bSuccess || ReturnAndDiscardFailedSave(ActivePreviousSlot, CompletedSlot, EEMSSlotSwitch::LeaveWorld);
 
 	if (bSuccess)
 	{
-		SetSlotUnavailable(CompletedSlot, false);
+		{
+			FScopedSaveStateWriteBatch StateBatch(*this);
+			SetSlotUnavailable(CompletedSlot, false);
+			if (bClearJournal)
+			{
+				ClearSaveJournal();
+			}
+		}
 		LastSuccessfulSaveSeconds = FPlatformTime::Seconds();
+		MarkSessionProgressCurrent();
 		OnAutosaveCompleted.Broadcast(CompletedReason);
 	}
 	else
 	{
+		if (bClearJournal)
+		{
+			ClearSaveJournal();
+		}
 		// The failed slot may hold a partial save. Continue from the last complete one.
 		OnAutosaveFailed.Broadcast(CompletedReason);
 	}
@@ -153,16 +171,21 @@ bool UEMSAutosaveSubsystem::CompleteSynchronousAutosave(
 		|| !ActiveSaveSlot.Equals(CompletedSlot, ESearchCase::IgnoreCase))
 	{
 		// The reservation is gone, so the EMS broadcast below is skipped.
-		AddonSaveSlotAwaitingActorsSaved.Reset();
 		return bSuccess;
 	}
 
 	if (UEMSObject* EMS = UEMSObject::Get(this); IsValid(EMS)
-		&& EMS->GetCurrentSaveUserName().Equals(ActiveSaveUser, ESearchCase::IgnoreCase))
+		&& EMS->GetCurrentSaveUserName().Equals(CompletedUser, ESearchCase::IgnoreCase))
 	{
+		const int32 ExpectedCountBefore = ExpectedActorsSavedEvents.Num();
+		ExpectedActorsSavedEvents.Add({ CompletedSlot, CompletedUser, false, !bSuccess });
 		EMS->BroadcastOnActorsSaved(
 			FAsyncSaveHelpers::GetMode(SaveDataFlags),
 			bSuccess);
+		if (ExpectedActorsSavedEvents.Num() > ExpectedCountBefore)
+		{
+			ExpectedActorsSavedEvents.RemoveAt(ExpectedCountBefore);
+		}
 	}
 
 	// EMS listeners are user code too. World cleanup may already have cleared the
@@ -201,7 +224,7 @@ bool UEMSAutosaveSubsystem::CompleteSynchronousAutosave(
 		return bSuccess;
 	}
 
-	ResetActiveSaveState(bClearJournal);
+	ResetActiveSaveState(false);
 	return bSuccess;
 }
 
@@ -214,6 +237,15 @@ void UEMSAutosaveSubsystem::AbortSynchronousAutosave()
 
 	const FName FailedReason = ActiveReason;
 	const FString FailedSlot = ActiveSaveSlot;
+	if (UEMSObject* EMS = UEMSObject::Get(this);
+		EMS && EMS->GetCurrentSaveUserName().Equals(ActiveSaveUser, ESearchCase::IgnoreCase))
+	{
+		const UEMSInfoSaveGame* Info = EMS->GetSlotInfoObject(FailedSlot);
+		if (Info && Info->LastSaveAttemptTime >= ActiveSlotInfoWriteStartSeconds)
+		{
+			SetSlotUnavailable(FailedSlot, true);
+		}
+	}
 	// The reservation is kept through the failure callbacks below, which must already see the exclusion.
 	bSaveTargetInFlight = false;
 

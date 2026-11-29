@@ -1,7 +1,9 @@
 //Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
 #include "EMSCheckpointUtils.h"
 
+#include "EMSAutosaveMapTravel.h"
 #include "EMSCheckpointSaveGame.h"
+#include "EMSPaths.h"
 #include "Engine/World.h"
 #include "Misc/PackageName.h"
 #include "UObject/Package.h"
@@ -20,7 +22,33 @@ FSoftObjectPath EMSCheckpoint::GetWorldAssetPath(const UWorld* World)
 
 bool EMSCheckpoint::IsSameWorld(const UWorld* World, const FSoftObjectPath& WorldPath)
 {
-	return World && !WorldPath.IsNull() && GetWorldAssetPath(World).GetAssetPath() == WorldPath.GetAssetPath();
+	if (!World || WorldPath.IsNull())
+	{
+		return false;
+	}
+
+	const FSoftObjectPath CurrentPath = GetWorldAssetPath(World);
+	const FString CurrentPackage = CurrentPath.GetLongPackageName();
+	const FString TargetPackage = WorldPath.GetLongPackageName();
+	if (CurrentPath.GetAssetPath() == WorldPath.GetAssetPath()
+		|| (!TargetPackage.IsEmpty() && CurrentPackage.Equals(TargetPackage, ESearchCase::IgnoreCase)))
+	{
+		return true;
+	}
+
+	// Honor EMS Level Redirects so checkpoints saved before a map rename still match the renamed world,
+	// whether a redirect entry maps to a full object path (/Game/Maps/New.New) or a package path (/Game/Maps/New).
+	const FString ResolvedPackage = EMSAutosaveMapTravel::ResolveLevelPackage(WorldPath.ToString());
+	if (!ResolvedPackage.IsEmpty() && CurrentPackage.Equals(ResolvedPackage, ESearchCase::IgnoreCase))
+	{
+		return true;
+	}
+
+	const FString ReversedCurrent = FPackageName::ObjectPathToPackageName(FRedirectHelpers::ResolveWorldLevel(CurrentPackage));
+	return !ReversedCurrent.IsEmpty()
+		&& !ReversedCurrent.Equals(CurrentPackage, ESearchCase::IgnoreCase)
+		&& (ReversedCurrent.Equals(ResolvedPackage, ESearchCase::IgnoreCase)
+			|| ReversedCurrent.Equals(TargetPackage, ESearchCase::IgnoreCase));
 }
 
 bool EMSCheckpoint::IsLoadableLegacyRecord(const UEMSCheckpointSaveGame* Save)

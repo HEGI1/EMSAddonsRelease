@@ -7,17 +7,17 @@ Use **EMS Actor Spawner** for runtime actors that belong to one streamed level o
 1. Place an **EMS Actor Spawner** in the level or cell that should own the actors.
 2. Call **Spawn Actor** on it. Keep the returned ID if you need to find the actor later.
 3. Call **Destroy Spawned Actor** to remove one permanently.
-4. Save and load normally through EMS.
+4. Save and load with **Level** enabled on the EMS nodes.
 
 Spawned actors don't need the EMS Actor Save Interface; the spawner saves and restores them.
 
 ## Good to know
 
-- **Spawn Actor** fails while EMS is saving or loading. Spawning from the spawner's own restore events is fine.
+- **Spawn Actor** can return an empty actor while EMS is busy. You can spawn from the spawner's own restore events, including **On Restore Finished**.
 - Restored actors get the normal EMS load callbacks.
 - Attachment to the spawner is restored. Re-attach spawned actors to each other in **On Actor Restored**.
 - Duplicating a spawner in the editor gives the copy a new identity. Moving it to another level keeps its identity.
-- A gameplay copy carrying a spawned actor's tags is adopted when the spawner next rebuilds its bindings during save or load. It receives its own ID and stable actor name, so references saved after adoption keep that path on reload. **On Actor Spawned** remains the event for actors created through the spawner's **Spawn Actor** node.
+- Gameplay copies that carry a spawned actor's tags receive their own saved identity when the spawner next saves or loads. **On Actor Spawned** fires for actors created with **Spawn Actor**.
 - Spawning, removal, and restoration run on the server or in standalone. Replication is your project's responsibility.
 
 ## Blueprint nodes

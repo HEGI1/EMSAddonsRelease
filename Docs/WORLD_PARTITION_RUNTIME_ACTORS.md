@@ -6,9 +6,9 @@ Use **Spawn World Partition Runtime Actor** for spawned actors that move around 
 
 1. Add the **EMS Actor Save Interface** to the actor class.
 2. Call **Spawn World Partition Runtime Actor** at a location inside a loaded cell.
-3. Save and load normally through EMS.
+3. Save and load with **Level** enabled on the EMS nodes. For automatic cell persistence, use the [streaming settings below](#multiple-maps-and-older-saves).
 
-Nothing needs to be placed. The spawn fails if the location isn't loaded yet or EMS is saving or loading, so handle failure and retry later.
+The addon creates its own manager. If the spawn returns an empty actor, wait for the destination cell to load or for the current EMS operation to finish before retrying.
 
 ## Good to know
 
@@ -23,7 +23,9 @@ Nothing needs to be placed. The spawn fails if the location isn't loaded yet or 
 
 ## Multiple maps and older saves
 
-Each map keeps its own actors. To keep several World Partition maps in one save slot, set EMS **Multi-Level Saving** to **Basic** or **Full**. With **Disabled** or **Streaming**, EMS keeps only the current map's data.
+For automatic EMS cell saving and loading, enable **Streaming Saving** and set **Multi-Level Saving** to **Streaming** for one map or **Full** for multiple maps. **Basic** can keep the registries for multiple persistent maps. Use **Full** when those maps also need automatic cell saving and loading.
+
+Use EMS **Runtime Classes** redirects if you rename a saved actor class.
 
 **Saves from before 1.3.0** are not restored for these actors, and a warning is logged. Save again to write data in the new format.
 
@@ -45,5 +47,3 @@ These are library nodes; no subsystem reference is needed.
 | Count loaded and unloaded actors | **Get Managed Runtime Actor Count**, **Get Dormant Runtime Actor Count** |
 
 Classes with an **EMS World Partition Placed Component** can't be spawned this way.
-
-This addon has no settings.

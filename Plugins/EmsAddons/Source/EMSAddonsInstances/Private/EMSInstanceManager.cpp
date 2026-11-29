@@ -4,6 +4,7 @@
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
+#include "EMSAddonsInstances.h"
 #include "Engine/Level.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -471,6 +472,9 @@ UInstancedStaticMeshComponent* AEMSInstanceManager::EnsureReplacementSource(
 	ReplacementComponent->ComponentTags.AddUnique(TEXT("EMSGeneratedReplacement"));
 	ReplacementComponent->ClearInstances();
 	ReplacementComponent->SetStaticMesh(ReplacementMesh);
+	// Archetype duplication copies OverrideMaterials from SourceComponent, which belong to
+	// the original mesh rather than ReplacementMesh.
+	ReplacementComponent->EmptyOverrideMaterials();
 	// Set explicitly rather than inherited, because the foliage case has no
 	// archetype to inherit it from.
 	ReplacementComponent->SetNumCustomDataFloats(
@@ -480,9 +484,19 @@ UInstancedStaticMeshComponent* AEMSInstanceManager::EnsureReplacementSource(
 		ReplacementComponent->SetupAttachment(
 			AttachParent,
 			SourceComponent->GetAttachSocketName());
+		ReplacementComponent->SetRelativeTransform(
+			SourceComponent->GetRelativeTransform());
 	}
-	ReplacementComponent->SetRelativeTransform(
-		SourceComponent->GetRelativeTransform());
+	else if (SourceComponent == SourceOwner->GetRootComponent())
+	{
+		ReplacementComponent->SetupAttachment(SourceComponent);
+		ReplacementComponent->SetRelativeTransform(FTransform::Identity);
+	}
+	else
+	{
+		ReplacementComponent->SetRelativeTransform(
+			SourceComponent->GetRelativeTransform());
+	}
 	SourceOwner->AddInstanceComponent(ReplacementComponent);
 	// AddInstanceComponent only records the component for instance cleanup. The
 	// source manager discovers live components through OwnedComponents, so both
@@ -592,6 +606,12 @@ AEMSInstanceManager::GetOrCreateReplacementSource(
 
 	if (SavedReplacementSources.Num() >= MaxReplacementSources)
 	{
+		UE_LOG(
+			LogEMSAddonsInstances,
+			Warning,
+			TEXT("Rejected ReplaceInstance because the manager reached its limit of %d replacement sources. Manager=%s"),
+			MaxReplacementSources,
+			*GetPathName());
 		return nullptr;
 	}
 

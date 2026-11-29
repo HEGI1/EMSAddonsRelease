@@ -9,6 +9,7 @@
 #include "EMSCheckpointUtils.h"
 #include "EMSMisc.h"
 #include "EMSObject.h"
+#include "EMSTypes.h"
 #include "Engine/GameInstance.h"
 #include "Engine/Texture2D.h"
 #include "Engine/World.h"
@@ -33,6 +34,8 @@ AEMSCheckpoint::AEMSCheckpoint()
 	Trigger->SetBoxExtent(FVector(100.0, 100.0, 100.0));
 	Trigger->SetCollisionProfileName(TEXT("Trigger"));
 	SetRootComponent(Trigger);
+	// The checkpoint actor is the authored restore point; never let an older save move it back.
+	Tags.AddUnique(EMS::SkipTransformTag);
 
 #if WITH_EDITORONLY_DATA
 	CheckpointSprite = CreateEditorOnlyDefaultSubobject<UBillboardComponent>(TEXT("CheckpointSprite"));
@@ -58,8 +61,11 @@ void AEMSCheckpoint::BeginPlay()
 
 	// Always start unarmed. A load may restore the pawn before or during BeginPlay,
 	// and an active trigger must never interpret restoration as gameplay entry.
-	SavedTriggerCollision = Trigger->GetCollisionEnabled();
-	Trigger->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	if (Trigger)
+	{
+		SavedTriggerCollision = Trigger->GetCollisionEnabled();
+		Trigger->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	}
 	bWaitingForCheckpointLoad = true;
 
 	if (UEMSObject* EMS = UEMSObject::Get(this))
@@ -173,18 +179,12 @@ bool AEMSCheckpoint::ActivateCheckpoint()
 	EnsureCheckpointId();
 	UGameInstance* GameInstance = GetGameInstance();
 	UEMSAutosaveSubsystem* Autosave = GameInstance ? GameInstance->GetSubsystem<UEMSAutosaveSubsystem>() : nullptr;
-	const TWeakObjectPtr<AEMSCheckpoint> WeakThis(this);
-	if (!Autosave || !Autosave->ActivateCheckpoint(this) || !WeakThis.IsValid())
-	{
-		return false;
-	}
-
-	WeakThis->OnCheckpointActivated.Broadcast();
-	return true;
+	return Autosave && Autosave->ActivateCheckpoint(this);
 }
 
 void AEMSCheckpoint::ResetCheckpoint()
 {
+	const bool bWasPending = bActivationPending;
 	bActivatedThisSession = false;
 	bActivationPending = false;
 	bForceSaveNextActivation = true;
@@ -192,6 +192,10 @@ void AEMSCheckpoint::ResetCheckpoint()
 
 	UGameInstance* GameInstance = GetGameInstance();
 	UEMSAutosaveSubsystem* Autosave = GameInstance ? GameInstance->GetSubsystem<UEMSAutosaveSubsystem>() : nullptr;
+	if (bWasPending && Autosave)
+	{
+		Autosave->DisassociateCheckpointActor(this);
+	}
 	const bool bAddonCheckpointLoad = Autosave && Autosave->IsCheckpointLoadInProgress();
 	const bool bPlayerLoadActive = UEMSAutosaveSubsystem::IsGameLoadActive(ESaveGameMode::MODE_Player);
 	if (bAddonCheckpointLoad || bPlayerLoadActive)
@@ -434,10 +438,13 @@ void AEMSCheckpoint::RefreshTriggerCollisionFromSaveData(UEMSAutosaveSubsystem* 
 	}
 
 	const bool bMatchesCurrentCheckpoint = Autosave && MatchesCheckpointRecord(Autosave->GetCurrentCheckpoint());
-	if (!bMatchesCurrentCheckpoint || (!bTriggerOnce && bActivatedThisSession))
+	const bool bCurrentSlotLoaded = Autosave && Autosave->HasLoadedCurrentSlot();
+	if (!bMatchesCurrentCheckpoint || bActivatedThisSession || bCurrentSlotLoaded)
 	{
-		// Nothing is currently restoring into this actor. A repeatable checkpoint
-		// that already activated this session must also rearm after streaming back in.
+		// Nothing is currently restoring into this actor. A checkpoint already activated
+		// or belonging to a save already loaded this session needs no metadata watch
+		// (one-shot checkpoints refuse re-entry in ActivateCheckpoint, and repeatable ones
+		// must rearm after loading or streaming back in).
 		RestoreTriggerCollision();
 		return;
 	}
@@ -528,7 +535,8 @@ void AEMSCheckpoint::ResolveCheckpointMetadataWatch()
 	}
 
 	const bool bMatchesCurrentCheckpoint = Autosave && MatchesCheckpointRecord(Autosave->GetCurrentCheckpoint());
-	if (!bMatchesCurrentCheckpoint || (!bTriggerOnce && bActivatedThisSession))
+	const bool bCurrentSlotLoaded = Autosave && Autosave->HasLoadedCurrentSlot();
+	if (!bMatchesCurrentCheckpoint || bActivatedThisSession || bCurrentSlotLoaded)
 	{
 		RestoreTriggerCollision();
 		return;

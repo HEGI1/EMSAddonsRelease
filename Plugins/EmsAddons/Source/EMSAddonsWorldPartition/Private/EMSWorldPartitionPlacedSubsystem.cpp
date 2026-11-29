@@ -5,6 +5,7 @@
 #include "EMSActorSaveInterface.h"
 #include "EMSAddonsActorBinary.h"
 #include "EMSAddonsActorNames.h"
+#include "EMSActors.h"
 #include "EMSAddonsWorldPartition.h"
 #include "EMSData.h"
 #include "EMSObject.h"
@@ -77,49 +78,6 @@ namespace
 		TMap<FGuid, bool> CellVisibility;
 		bool bBuilt = false;
 	};
-
-	/** Save logical gravity even if the independent guard has borrowed the flag. */
-	bool SavePlacedActor(AActor* Actor, TArray<uint8>& OutBinary)
-	{
-		if (!IsValid(Actor)) return false;
-		UEMSObject* EMSObject = UEMSObject::Get(Actor);
-		if (!EMSObject) return false;
-		struct FGravityRestore
-		{
-			TArray<TPair<TWeakObjectPtr<UPrimitiveComponent>, bool>> Flags;
-			TWeakObjectPtr<const UEMSPhysicsStreamingGuardComponent> Guard;
-			uint64 HoldGeneration = 0;
-			~FGravityRestore()
-			{
-				const UEMSPhysicsStreamingGuardComponent* CurrentGuard = Guard.Get();
-				if (!CurrentGuard || CurrentGuard->GetStreamingHoldGeneration() != HoldGeneration) return;
-				for (const auto& Flag : Flags)
-				{
-					if (UPrimitiveComponent* Body = Flag.Key.Get()) Body->SetEnableGravity(Flag.Value);
-				}
-			}
-		} Restore;
-		if (const UEMSPhysicsStreamingGuardComponent* Guard = Actor->FindComponentByClass<UEMSPhysicsStreamingGuardComponent>())
-		{
-			Restore.Guard = Guard;
-			Restore.HoldGeneration = Guard->GetStreamingHoldGeneration();
-			for (UActorComponent* Component : Actor->GetComponents())
-			{
-				UPrimitiveComponent* Body = Cast<UPrimitiveComponent>(Component);
-				bool bGravity;
-				if (Body && Guard->GetGravityBeforeStreamingHold(Body, bGravity))
-				{
-					Restore.Flags.Emplace(Body, bool(Body->BodyInstance.bEnableGravity));
-					Body->SetEnableGravity(bGravity);
-				}
-			}
-		}
-		// User callbacks may destroy the owner and explicitly collect garbage.
-		TStrongObjectPtr<AActor> ActorScope(Actor);
-		FGameObjectSaveData Data;
-		EMSObject->SaveActorToBinary(Actor, Data);
-		return IsValid(Actor) && EMSAddons::PackActorSaveData(Data, OutBinary);
-	}
 }
 
 bool UEMSWorldPartitionPlacedSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
@@ -211,8 +169,7 @@ AEMSWorldPartitionRuntimeManager* UEMSWorldPartitionPlacedSubsystem::GetManager(
 
 bool UEMSWorldPartitionPlacedSubsystem::IsEMSBusy() const
 {
-	UEMSObject* EMSObject = BoundEMSObject.Get();
-	return bLoading || (EMSObject && (EMSObject->IsInitialWorldPartitionLoading() || EMSObject->IsAsyncTaskActive(false)));
+	return bLoading || EMSAddons::IsLevelPersistenceBusy(BoundEMSObject.Get());
 }
 
 FEMSWorldPartitionPlacedActorRecord* UEMSWorldPartitionPlacedSubsystem::FindRecord(const FGuid& Id)
@@ -291,7 +248,7 @@ bool UEMSWorldPartitionPlacedSubsystem::RegisterPlacedActor(UEMSWorldPartitionPl
 		{
 			TGuardValue<bool> Guard(bCapturing, true);
 			TGuardValue<AActor*> BaselineActor(BaselineCaptureActor, Actor);
-			if (!SavePlacedActor(Actor, Baseline.State.ActorBinaryData)) return false;
+			if (!EMSAddonsWorldPartition::SaveActorToBinaryPreservingGravity(Actor, Baseline.State.ActorBinaryData)) return false;
 		}
 		// Save callbacks can destroy the actor or invalidate the coordinator.
 		if (!IsValid(Actor)) return false;
@@ -347,7 +304,7 @@ bool UEMSWorldPartitionPlacedSubsystem::Capture(const FGuid& Id)
 	FEMSWorldPartitionPlacedActorRecord Copy = *Record;
 	const uint64 Generation = LoadGeneration;
 	TGuardValue<bool> Guard(bCapturing, true);
-	if (!SavePlacedActor(Actor, Copy.State.ActorBinaryData))
+	if (!EMSAddonsWorldPartition::SaveActorToBinaryPreservingGravity(Actor, Copy.State.ActorBinaryData))
 	{
 		UE_LOG(LogEMSAddonsWorldPartition, Warning, TEXT("Placed actor capture failed; its previous complete record is retained. Id=%s"), *Id.ToString());
 		return false;
@@ -424,7 +381,7 @@ bool UEMSWorldPartitionPlacedSubsystem::Restore(const FEMSWorldPartitionPlacedAc
 {
 	const FGuid Id = Record.State.LocalId;
 	if (!CanOperate() || Record.bDestroyed || LiveActors.Contains(Id) || RejectedIds.Contains(Id)) return false;
-	UClass* Class = Record.State.ActorClass.TryLoadClass<AActor>();
+	UClass* Class = FSpawnHelpers::ResolveSpawnClass(Record.State.ActorClass.ToString());
 	FGameObjectSaveData Data;
 	if (!Id.IsValid() || Record.ActorName.IsNone() || Record.ComponentName.IsNone()
 		|| Record.State.RecordVersion != FEMSWorldPartitionRuntimeActorRecord::CurrentVersion
@@ -471,7 +428,6 @@ bool UEMSWorldPartitionPlacedSubsystem::Restore(const FEMSWorldPartitionPlacedAc
 	// Blueprint construction can replace the marker, so bind its recreated copy.
 	if (IsValid(Actor))
 	{
-		Component = Actor->FindComponentByClass<UEMSWorldPartitionPlacedComponent>();
 		TInlineComponentArray<UEMSWorldPartitionPlacedComponent*> Markers(Actor);
 		Component = Markers.Num() == 1 ? Markers[0] : nullptr;
 		if (Component) Component->SetRestoredIdentity(Id);
@@ -482,6 +438,15 @@ bool UEMSWorldPartitionPlacedSubsystem::Restore(const FEMSWorldPartitionPlacedAc
 		RemoveLiveActor(Id);
 		return false;
 	}
+	// Placed AI pawns use PlacedInWorld by default, which runtime SpawnActor does not trigger.
+	if (APawn* Pawn = Cast<APawn>(Actor))
+	{
+		if (!Pawn->GetController() && Pawn->AutoPossessAI == EAutoPossessAI::PlacedInWorld)
+		{
+			Pawn->SpawnDefaultController();
+		}
+	}
+	EMSAddons::PrepareActorStructProperties(Actor);
 	EMSObject->LoadActorFromBinary(Actor, Data, true);
 	const bool bRestored = IsValid(Actor) && LiveActors.FindRef(Id).Get() == Actor;
 	if (bRestored)
@@ -618,12 +583,13 @@ void UEMSWorldPartitionPlacedSubsystem::HandleManagerLoaded(AEMSWorldPartitionRu
 void UEMSWorldPartitionPlacedSubsystem::HandlePersistentLevelLoaded(const TArray<TSoftObjectPtr<AActor>>& LoadedActors)
 {
 	(void)LoadedActors;
-	if (!CanOperate() || !GetManager()) return;
+	AEMSWorldPartitionRuntimeManager* Manager = GetManager();
+	if (!CanOperate() || !Manager) return;
 	bHasLoadedPlacedState = true;
-	if (!bManagerLoadedSinceCompletion)
+	if (!bManagerLoadedSinceCompletion && !FActorHelpers::IsLoaded(Manager))
 	{
 		// A legacy save without a manager means authored defaults for placed actors.
-		HandleManagerPreLoad(PrimaryManager.Get());
+		HandleManagerPreLoad(Manager);
 		bLoading = false;
 	}
 	bManagerLoadedSinceCompletion = false;
@@ -659,9 +625,16 @@ void UEMSWorldPartitionPlacedSubsystem::HandleLevelBeginMakingInvisible(
 		if (!bSupportDeparting && !(Coverage.bCovered && !Coverage.IsVisible())) continue;
 		const FGuid RequiredCell = bSupportDeparting ? Cell->GetGuid() : FGuid();
 		if (!DeferredSupportCells.Contains(Id) || bSupportDeparting) DeferredSupportCells.Add(Id, RequiredCell);
+		if (FEMSWorldPartitionPlacedActorRecord* ExistingPending = DeferredDormancy.Find(Id))
+		{
+			if (bSupportDeparting)
+			{
+				ExistingPending->State.RequiredCellGuid = RequiredCell;
+			}
+		}
 		// Keep the first pre-departure snapshot, before gravity can move the actor.
 		// Only private staging storage changes while EMS owns the manager array.
-		if (!DeferredDormancy.Contains(Id) && !bCapturing && !bRestoringActor)
+		else if (!bCapturing && !bRestoringActor)
 		{
 			const FEMSWorldPartitionPlacedActorRecord* Baseline = AuthoredDefaults.Find(Id);
 			if (!Baseline) continue;
@@ -670,9 +643,13 @@ void UEMSWorldPartitionPlacedSubsystem::HandleLevelBeginMakingInvisible(
 			Copy.State.RequiredCellGuid = RequiredCell;
 			const uint64 Generation = LoadGeneration;
 			TGuardValue<bool> Capturing(bCapturing, true);
-			if (SavePlacedActor(Actor, Copy.State.ActorBinaryData) && Generation == LoadGeneration
+			if (EMSAddonsWorldPartition::SaveActorToBinaryPreservingGravity(Actor, Copy.State.ActorBinaryData) && Generation == LoadGeneration
 				&& IsValid(Actor) && LiveActors.FindRef(Id).Get() == Actor)
 			{
+				if (const FGuid* LatestSupport = DeferredSupportCells.Find(Id))
+				{
+					if (LatestSupport->IsValid()) Copy.State.RequiredCellGuid = *LatestSupport;
+				}
 				DeferredDormancy.Add(Id, MoveTemp(Copy));
 			}
 		}

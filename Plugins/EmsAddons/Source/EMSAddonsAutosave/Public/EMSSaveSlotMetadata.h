@@ -14,6 +14,8 @@ class EMSADDONSAUTOSAVE_API UEMSSaveSlotMetadata : public UEMSCustomSaveGame
 
 public:
 	UEMSSaveSlotMetadata();
+	virtual void Serialize(FArchive& Ar) override;
+	bool HasLoadedMetadata() const { return bLoadedMetadata; }
 
 	UPROPERTY(SaveGame)
 	FText DisplayName;
@@ -29,4 +31,7 @@ public:
 	 */
 	UPROPERTY(SaveGame)
 	FString CompletedSaveId;
+
+private:
+	bool bLoadedMetadata = false;
 };

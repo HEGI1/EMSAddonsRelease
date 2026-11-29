@@ -6,6 +6,7 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
 #include "CoreGlobals.h"
+#include "EMSAddonsActorBinary.h"
 #include "EMSAddonsAuthority.h"
 #include "EMSAddonsGameThread.h"
 #include "EMSAddonsInstances.h"
@@ -195,8 +196,7 @@ bool AEMSInstancedSourceManager::IsEMSBusy() const
 #if WITH_DEV_AUTOMATION_TESTS
 	if (bForceEMSBusyForTests) return true;
 #endif
-	const UEMSObject* EMS = UEMSObject::Get(this);
-	return EMS && (EMS->IsInitialWorldPartitionLoading() || EMS->IsAsyncTaskActive(false));
+	return EMSAddons::IsLevelPersistenceBusy(UEMSObject::Get(this));
 }
 
 void AEMSInstancedSourceManager::ApplyDeferredSavedDeltas()
@@ -611,11 +611,27 @@ void AEMSInstancedSourceManager::RefreshLoadedSources()
 		ChangedSources.Add(Delta.SourceId);
 	}
 
+	for (auto It = MutatedBaselineLevels.CreateIterator(); It; ++It)
+	{
+		if (AmbiguousSources.Contains(It.Key()) || !It.Value().IsValid())
+		{
+			It.RemoveCurrent();
+		}
+	}
 	for (auto It = SourceBaselines.CreateIterator(); It; ++It)
 	{
+		const bool bMutatedLevelAlive = MutatedBaselineLevels.Contains(It.Key());
 		if (AmbiguousSources.Contains(It.Key())
 			|| (!LoadedSources.Contains(It.Key())
-				&& !ChangedSources.Contains(It.Key())))
+				&& !ChangedSources.Contains(It.Key())
+				&& !bMutatedLevelAlive))
+		{
+			It.RemoveCurrent();
+		}
+	}
+	for (auto It = LiveGameplayData.CreateIterator(); It; ++It)
+	{
+		if (!LoadedSources.Contains(It.Key()) || AmbiguousSources.Contains(It.Key()))
 		{
 			It.RemoveCurrent();
 		}
@@ -1718,12 +1734,20 @@ void AEMSInstancedSourceManager::RemoveSourcesInLevel(ULevel* Level)
 		if (!SourceOwner || SourceOwner->GetLevel() == Level)
 		{
 			// An unchanged source can rebuild its authored baseline on arrival.
-			// Changed sources keep theirs: hide/show may reuse mutated components.
-			if (!ChangedSources.Contains(It.Key()))
+			// Changed sources keep theirs while their level remains alive in memory:
+			// hide/show may reuse mutated components even after loading an earlier save.
+			if (ChangedSources.Contains(It.Key()))
 			{
+				MutatedBaselineLevels.Add(It.Key(), Level);
+			}
+			else if (const TWeakObjectPtr<ULevel>* MutatedLevel = MutatedBaselineLevels.Find(It.Key());
+				!MutatedLevel || !MutatedLevel->IsValid())
+			{
+				MutatedBaselineLevels.Remove(It.Key());
 				SourceBaselines.Remove(It.Key());
 			}
 			ForgetSource(It.Key());
+			LiveGameplayData.Remove(It.Key());
 			AmbiguousSources.Remove(It.Key());
 			It.RemoveCurrent();
 		}

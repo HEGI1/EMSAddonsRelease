@@ -6,6 +6,7 @@
 #include "EMSActorSaveInterface.h"
 #include "EMSAddonsActorBinary.h"
 #include "EMSAddonsActorNames.h"
+#include "EMSActors.h"
 #include "EMSAddonsWorldPartition.h"
 #include "EMSData.h"
 #include "EMSObject.h"
@@ -172,8 +173,7 @@ bool UEMSWorldPartitionRuntimeSubsystem::IsEMSBusy() const
 #if WITH_DEV_AUTOMATION_TESTS
 	if (bForceEMSBusyForTests) return true;
 #endif
-	const UEMSObject* EMS = BoundEMSObject.Get();
-	return bLoading || (EMS && (EMS->IsInitialWorldPartitionLoading() || EMS->IsAsyncTaskActive(false)));
+	return bLoading || EMSAddons::IsLevelPersistenceBusy(BoundEMSObject.Get());
 }
 
 void UEMSWorldPartitionRuntimeSubsystem::StageDormancy(const FGuid& LocalId, AActor* Actor, const FGuid& RequiredCell)
@@ -500,6 +500,11 @@ AActor* UEMSWorldPartitionRuntimeSubsystem::SpawnManagedActor(
 		return nullptr;
 	}
 
+	if (Actor->GetRootComponent())
+	{
+		Candidate.SavedTransform = Actor->GetActorTransform();
+	}
+
 	if (!SaveActorState(Actor, Candidate.ActorBinaryData))
 	{
 		DiscardActor(Actor);
@@ -558,7 +563,7 @@ void UEMSWorldPartitionRuntimeSubsystem::DiscardActor(AActor* Actor)
 	//Release the stable name first so a later restoration of the same record can claim it.
 	const FName DisposalName(*FString::Printf(
 		TEXT("EMS_WPRuntime_Discarded_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
-	Actor->Rename(*DisposalName.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional);
+	Actor->Rename(*DisposalName.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
 	const bool bPreviouslySuppressed = bSuppressGameplayDestruction;
 	bSuppressGameplayDestruction = true;
 	TGuardValue<AActor*> SuppressedActor(SuppressedDestructionActor, Actor);
@@ -647,18 +652,7 @@ bool UEMSWorldPartitionRuntimeSubsystem::SaveActorState(AActor* Actor, TArray<ui
 		return false;
 	}
 #endif
-	if (!IsValid(Actor))
-	{
-		return false;
-	}
-	UEMSObject* EMSObject = UEMSObject::Get(Actor);
-	if (!IsValid(EMSObject))
-	{
-		return false;
-	}
-	FGameObjectSaveData SaveData;
-	EMSObject->SaveActorToBinary(Actor, SaveData);
-	return EMSAddons::PackActorSaveData(SaveData, OutBinary);
+	return EMSAddonsWorldPartition::SaveActorToBinaryPreservingGravity(Actor, OutBinary);
 }
 
 bool UEMSWorldPartitionRuntimeSubsystem::LoadActorState(
@@ -680,6 +674,7 @@ bool UEMSWorldPartitionRuntimeSubsystem::LoadActorState(
 	{
 		return false;
 	}
+	EMSAddons::PrepareActorStructProperties(Actor);
 	EMSObject->LoadActorFromBinary(Actor, SaveData, bDeferredSpawn);
 	return true;
 }
@@ -776,7 +771,7 @@ bool UEMSWorldPartitionRuntimeSubsystem::DestroyActorInternally(const FGuid& Loc
 	TGuardValue<AActor*> SuppressedActor(SuppressedDestructionActor, Actor);
 	const FName DisposalName(*FString::Printf(
 		TEXT("EMS_WPRuntime_Disposed_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
-	if (!Actor->Rename(*DisposalName.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional))
+	if (!Actor->Rename(*DisposalName.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty))
 	{
 		bSuppressGameplayDestruction = bPreviouslySuppressed;
 		UE_LOG(
@@ -808,7 +803,7 @@ bool UEMSWorldPartitionRuntimeSubsystem::DestroyActorInternally(const FGuid& Loc
 		return true;
 	}
 
-	if (!Actor->Rename(*OriginalName.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional))
+	if (!Actor->Rename(*OriginalName.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty))
 	{
 		UE_LOG(
 			LogEMSAddonsWorldPartition,
@@ -848,11 +843,7 @@ bool UEMSWorldPartitionRuntimeSubsystem::ValidateRecord(
 	{
 		return false;
 	}
-	OutClass = Record.ActorClass.ResolveClass();
-	if (!OutClass)
-	{
-		OutClass = Record.ActorClass.TryLoadClass<AActor>();
-	}
+	OutClass = FSpawnHelpers::ResolveSpawnClass(Record.ActorClass.ToString());
 	return OutClass
 		&& OutClass->IsChildOf(AActor::StaticClass())
 		&& !OutClass->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists)
@@ -931,6 +922,7 @@ bool UEMSWorldPartitionRuntimeSubsystem::RestoreRecord(const FEMSWorldPartitionR
 		DiscardActor(Actor);
 		return false;
 	}
+	TStrongObjectPtr<AActor> ActorScope(Actor);
 	UEMSObject* EMSObject = UEMSObject::Get(Actor);
 	if (!EMSObject)
 	{
@@ -990,52 +982,70 @@ void UEMSWorldPartitionRuntimeSubsystem::RestoreVisibleDormantRecords()
 		return;
 	}
 
+	// Snapshot candidate IDs, not the record array: restore callbacks may add or remove records.
+	TArray<FGuid> CandidateIds;
+	TMap<FGuid, int32> RecordIndices;
 	TSet<FGuid> SeenIds;
 	TSet<FGuid> DuplicateIds;
-	for (const FEMSWorldPartitionRuntimeActorRecord& Record : Manager->RuntimeActorRecords)
+	const int32 ProcessCount = FMath::Min(Manager->RuntimeActorRecords.Num(), MaxRuntimeActorRecords);
+	CandidateIds.Reserve(ProcessCount);
+	for (int32 Index = 0; Index < Manager->RuntimeActorRecords.Num(); ++Index)
 	{
-		if (Record.LocalId.IsValid() && SeenIds.Contains(Record.LocalId))
+		const FGuid& LocalId = Manager->RuntimeActorRecords[Index].LocalId;
+		if (LocalId.IsValid() && SeenIds.Contains(LocalId))
 		{
-			DuplicateIds.Add(Record.LocalId);
+			DuplicateIds.Add(LocalId);
 		}
-		SeenIds.Add(Record.LocalId);
+		SeenIds.Add(LocalId);
+		if (Index < ProcessCount)
+		{
+			RecordIndices.FindOrAdd(LocalId, Index);
+			CandidateIds.Add(LocalId);
+		}
 	}
 
 	// Read once for the whole pass, and only when a record actually names a cell.
 	TSet<FGuid> VisibleCellGuids;
 	bool bVisibleCellsGathered = false;
 
-	const int32 ProcessCount = FMath::Min(Manager->RuntimeActorRecords.Num(), MaxRuntimeActorRecords);
-	for (int32 Index = 0; Index < ProcessCount; ++Index)
+	for (const FGuid& LocalId : CandidateIds)
 	{
-		//RestoreRecord below can grow or shrink the array through user callbacks.
-		if (!Manager->RuntimeActorRecords.IsValidIndex(Index))
+		if (!PrimaryManager.IsValid())
 		{
-			break;
+			return;
 		}
-		const FEMSWorldPartitionRuntimeActorRecord& Record = Manager->RuntimeActorRecords[Index];
-		if (LiveActorsById.Contains(Record.LocalId)
-			|| DuplicateIds.Contains(Record.LocalId)
-			|| RejectedRecordIds.Contains(Record.LocalId))
+		if (LiveActorsById.Contains(LocalId)
+			|| DuplicateIds.Contains(LocalId)
+			|| RejectedRecordIds.Contains(LocalId))
 		{
 			continue;
 		}
-		if (Record.RequiredCellGuid.IsValid() && DoesRuntimeCellExist(Record.RequiredCellGuid))
+		const TArray<FEMSWorldPartitionRuntimeActorRecord>& Records = PrimaryManager->RuntimeActorRecords;
+		const int32 HintIndex = RecordIndices.FindRef(LocalId);
+		const FEMSWorldPartitionRuntimeActorRecord* Record =
+			Records.IsValidIndex(HintIndex) && Records[HintIndex].LocalId == LocalId
+				? &Records[HintIndex]
+				: FindRecord(LocalId);
+		if (!Record)
+		{
+			continue;
+		}
+		if (Record->RequiredCellGuid.IsValid() && DoesRuntimeCellExist(Record->RequiredCellGuid))
 		{
 			if (!bVisibleCellsGathered)
 			{
 				GatherVisibleCellGuids(GetWorld(), VisibleCellGuids);
 				bVisibleCellsGathered = true;
 			}
-			if (!VisibleCellGuids.Contains(Record.RequiredCellGuid))
+			if (!VisibleCellGuids.Contains(Record->RequiredCellGuid))
 			{
 				continue;
 			}
 		}
 		if (EMSAddonsWorldPartition::QueryCellCoverage(
-			GetWorld(), Record.SavedTransform.GetLocation()).IsVisible())
+			GetWorld(), Record->SavedTransform.GetLocation()).IsVisible())
 		{
-			RestoreRecord(Record);
+			RestoreRecord(*Record);
 		}
 	}
 }
@@ -1181,7 +1191,12 @@ void UEMSWorldPartitionRuntimeSubsystem::HandlePersistentLevelLoaded(
 	bLoading = false;
 	RefreshPrimaryManager(false);
 	AEMSWorldPartitionRuntimeManager* Manager = PrimaryManager.Get();
-	if (bManagerLoaded || !Manager)
+	if (bManagerLoaded)
+	{
+		RestoreVisibleDormantRecords();
+		return;
+	}
+	if (!Manager || FActorHelpers::IsLoaded(Manager))
 	{
 		return;
 	}

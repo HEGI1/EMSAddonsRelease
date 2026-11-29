@@ -82,6 +82,7 @@ UEMSPhysicsStreamingGuardComponent::UEMSPhysicsStreamingGuardComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
 	PrimaryComponentTick.TickGroup = TG_PrePhysics;
+	PrimaryComponentTick.TickInterval = 0.25f;
 	bAutoActivate = true;
 }
 
@@ -1207,7 +1208,11 @@ void UEMSPhysicsStreamingGuardComponent::BeginHold(const EEMSHoldReason Reason)
 
 void UEMSPhysicsStreamingGuardComponent::ResumeOwnerPhysics()
 {
-	if (UWorld* World = GetWorld()) World->GetTimerManager().ClearTimer(SuspendedEvaluationTimer);
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(SuspendedEvaluationTimer);
+		World->GetTimerManager().ClearTimer(DeferredMovementHoldTimer);
+	}
 	if (bSuspended) ++StreamingHoldGeneration;
 	for (const FEMSSuspendedBody& Body : SuspendedBodies)
 	{
@@ -1331,11 +1336,16 @@ void UEMSPhysicsStreamingGuardComponent::EvaluateSuspendedSupport()
 bool UEMSPhysicsStreamingGuardComponent::GetGravityBeforeStreamingHold(
 	const UPrimitiveComponent* Component, bool& OutGravity) const
 {
+	if (!Component)
+	{
+		return false;
+	}
 	for (const FEMSSuspendedBody& Body : SuspendedBodies)
 	{
 		if (Body.Component.Get() == Component)
 		{
-			OutGravity = Body.bWasGravityEnabled;
+			// Match ResumeOwnerPhysics: if gameplay enabled gravity during the hold, that decision stands.
+			OutGravity = Component->BodyInstance.bEnableGravity ? true : Body.bWasGravityEnabled;
 			return true;
 		}
 	}

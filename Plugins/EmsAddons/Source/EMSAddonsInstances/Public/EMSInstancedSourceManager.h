@@ -401,6 +401,12 @@ private:
 		LoadedSources;
 	TMap<FEMSInstanceSourceId, FResolvedSourceState> SourceBaselines;
 	/**
+	 * Keeps track of levels that still hold mutated components in memory (e.g.
+	 * LoadedNotVisible) so loading an earlier save without their deltas does not
+	 * drop their authored baselines before those levels are actually unloaded.
+	 */
+	TMap<FEMSInstanceSourceId, TWeakObjectPtr<ULevel>> MutatedBaselineLevels;
+	/**
 	 * Sources already reconciled since the current load began.
 	 *
 	 * Keyed by identity alone. Tracking the component object here as well would
