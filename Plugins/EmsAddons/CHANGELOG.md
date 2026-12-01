@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.3 - 2026-12-01
+
+### Fixed
+
+- **Autosave and Checkpoints:** querying checkpoint state no longer caches `EMSCheckpoint` inside EMS's cached custom saves, so EMS **Save Custom** (with no object input) never creates phantom slots before the first save, fails while playing a read-only backup slot, or overwrites a checkpoint backup's record.
+- **Autosave and Checkpoints:** **Load Save** and **Load Last Checkpoint** recover and report failure instead of staying stuck in progress if EMS silently destroys an active or adopted load task without firing completion or failure callbacks (such as World Partition canceling an initial load when a cell streams out).
+- **Autosave and Checkpoints:** direct Level-only EMS loads (or slots without Player data) now mark the current slot loaded and unlock repeatable checkpoints, and **Load Save** / **Load Last Checkpoint** completion always marks session progress current for the loaded-progress guard.
+- **Autosave and Checkpoints:** an interrupted or incomplete single-slot save with no other valid saves in the profile no longer blocks periodic or after-map-load autosaves under **Automatic Saves Require Loaded Progress**.
+- **Autosave and Checkpoints:** **Has Checkpoint** and **Get Current Checkpoint** verify that the checkpoint's EMS slot still exists (matching **Load Last Checkpoint**), and discarding a failed or crashed save on console file systems also removes uncached slot metadata, checkpoint records, and carried custom files. **Is Checkpoint Load In Progress** is now grouped under **EMS Addons|Autosave and Checkpoints|Checkpoint** in Blueprint.
+
 ## 1.4.2 - 2026-11-29
 
 ### Fixed

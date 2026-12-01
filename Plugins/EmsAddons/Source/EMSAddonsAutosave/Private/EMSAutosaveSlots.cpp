@@ -781,7 +781,7 @@ bool UEMSAutosaveSubsystem::ReturnAndDiscardFailedSave(const FString& PreviousSl
 	}
 
 	// EMS refuses the delete while one of its tasks is running.
-	EMS->DeleteAllSaveDataForSlot(Failed);
+	DeleteSaveSlotData(*EMS, Failed);
 	if (DoesSaveSlotRemain(Failed))
 	{
 		LogMessage(FString::Printf(TEXT("The save of %s failed and its incomplete data could not be deleted. Do not load it."), *Failed), true);
@@ -808,16 +808,79 @@ bool UEMSAutosaveSubsystem::HasWrittenActiveSlotInfo() const
 	return true;
 }
 
+void UEMSAutosaveSubsystem::DeleteSaveSlotData(UEMSObject& EMS, const FString& SlotName) const
+{
+	const FString ValidSlot = FSavePaths::ValidateSaveName(SlotName);
+	if (EMS.IsAsyncTaskActive(false) || !FSavePaths::IsSlotNameAllowed(ValidSlot))
+	{
+		return;
+	}
+
+	EMS.DeleteAllSaveDataForSlot(ValidSlot);
+	if (!FSettingHelpers::IsConsoleFileSystem())
+	{
+		return;
+	}
+
+	// On console file systems, EMS cannot enumerate slot directories and DeleteAllSaveDataForSlot
+	// only removes cached custom saves. Delete uncached addon metadata, checkpoint records, and
+	// carried custom files explicitly so discarded slots do not leave orphaned files behind.
+	const FString& MetadataFile = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
+	if (EMS.DoesCustomSaveExist(ValidSlot, MetadataFile))
+	{
+		DeleteCustomSaveFile(EMS, ValidSlot, MetadataFile);
+	}
+	for (const FString& File : GetCarriedCustomFiles(true))
+	{
+		if (EMS.DoesCustomSaveExist(ValidSlot, File))
+		{
+			DeleteCustomSaveFile(EMS, ValidSlot, File);
+		}
+	}
+}
+
 bool UEMSAutosaveSubsystem::DoesSaveSlotRemain(const FString& SlotName) const
 {
 	const UEMSObject* EMS = UEMSObject::Get(this);
+	if (!EMS)
+	{
+		return false;
+	}
 	// Desktop EMS also lists directories whose Slot Info was removed but whose
 	// remaining custom files could not be deleted. Slot Info alone cannot prove cleanup.
-	return EMS && (EMS->DoesSaveSlotExist(SlotName)
+	if (EMS->DoesSaveSlotExist(SlotName)
 		|| EMS->GetSortedSaveSlots().ContainsByPredicate([&SlotName](const FString& Slot)
 		{
 			return Slot.Equals(SlotName, ESearchCase::IgnoreCase);
-		}));
+		}))
+	{
+		return true;
+	}
+	if (!FSettingHelpers::IsConsoleFileSystem())
+	{
+		return false;
+	}
+
+	// Console EMS lists only slots that have a Slot Info file; check remaining slot and
+	// uncached addon/carried custom files directly so partial console slots are still detected.
+	if (FSaveFileIntegrity::DoesSaveExist(FFileContext(0, EMS->PlayerSaveFile(SlotName)))
+		|| FSaveFileIntegrity::DoesSaveExist(FFileContext(0, EMS->ActorSaveFile(SlotName))))
+	{
+		return true;
+	}
+	const FString& MetadataFile = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
+	if (EMS->DoesCustomSaveExist(SlotName, MetadataFile))
+	{
+		return true;
+	}
+	for (const FString& File : GetCarriedCustomFiles(true))
+	{
+		if (EMS->DoesCustomSaveExist(SlotName, File))
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 bool UEMSAutosaveSubsystem::IsSlotUnavailable(const FString& SlotName) const
@@ -1054,10 +1117,11 @@ bool UEMSAutosaveSubsystem::CarryCustomFiles(const FString& SourceSlot, const FS
 	// is written again, so only the primary can keep (or invalidate) that checkpoint.
 	const FString SourcePrimary = GetPrimarySlotName(ValidSource);
 	const bool bBackupSource = !SourcePrimary.Equals(ValidSource, ESearchCase::IgnoreCase);
+	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
 	bool bUpgradeInTarget = false;
 	bool bDropRecord = false;
 	bool bUpgradedSourceRecord = false;
-	if (bIncludeCheckpointRecord)
+	if (bIncludeCheckpointRecord && EMS->DoesCustomSaveExist(ValidSource, RecordFile))
 	{
 		if (!bBackupSource && !UpgradeLegacyCheckpointRecord(ValidSource, FString(), &bUpgradedSourceRecord))
 		{
@@ -1071,7 +1135,6 @@ bool UEMSAutosaveSubsystem::CarryCustomFiles(const FString& SourceSlot, const FS
 			&& FSavePaths::ValidateSaveName(SourceRecord.SaveSlot).Equals(ValidTarget, ESearchCase::IgnoreCase);
 		bUpgradeInTarget = bBackupSource && !bDropRecord && EMSCheckpoint::IsLoadableLegacyRecord(SourceSave);
 	}
-	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
 
 	// RestoreOwnBackupBeforeSave already copied every carried file (and deleted missing ones)
 	// from the backup onto its primary slot. Only drop/upgrade the checkpoint record as needed.
@@ -1462,6 +1525,7 @@ void UEMSAutosaveSubsystem::BeginSaveLoad(UWorld* LoadedWorld)
 		FailSaveLoad(TEXT("The save could not be loaded because EMS could not start a load operation."));
 		return;
 	}
+	bTrackedLoadFinishing = false;
 	ActiveLoadTask->OnCompleted.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadCompleted);
 	ActiveLoadTask->OnFailed.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadFailed);
 	ActiveLoadTask->Activate();
@@ -1497,6 +1561,7 @@ bool UEMSAutosaveSubsystem::AdoptRunningLoad()
 	}
 
 	AdoptedLoadTask = Running;
+	bTrackedLoadFinishing = false;
 	Running->OnCompleted.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadCompleted);
 	Running->OnFailed.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadFailed);
 	LogMessage(TEXT("Reporting the result of the EMS load the game started on arrival."));
@@ -1513,6 +1578,7 @@ void UEMSAutosaveSubsystem::CompleteSaveLoad()
 
 	const FString LoadedSlot = SaveBeingLoaded;
 	ResetSaveLoadState();
+	MarkSessionProgressCurrent();
 	MarkCurrentSlotLoaded();
 	LogMessage(FString::Printf(TEXT("Loaded save %s."), *LoadedSlot));
 	RefreshCheckpointActorsFromSaveData();
@@ -1539,6 +1605,7 @@ void UEMSAutosaveSubsystem::ResetSaveLoadState()
 	SaveLoadUser.Reset();
 	SaveLoadLevel = NAME_None;
 	bSaveLoadAfterTravel = false;
+	bTrackedLoadFinishing = false;
 	if (!bCheckpointLoadAfterTravel)
 	{
 		SlotBeforeTravelLoad.Reset();

@@ -1,6 +1,6 @@
 # Easy Multi Save Addons
 
-**Current Version: 1.4.2**
+**Current Version: 1.4.3**
 
 **Easy Multi Save Addons** adds autosaves, checkpoints, and support for streamed actors and other gameplay state to Easy Multi Save (EMS). Pick an addon below and follow its quick start.
 

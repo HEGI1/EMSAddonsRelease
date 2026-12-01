@@ -295,7 +295,7 @@ public:
 	static bool IsGameLoadActive(ESaveGameMode Mode = ESaveGameMode::MODE_All);
 
 	/** True while Load Last Checkpoint is travelling or running its EMS load. */
-	UFUNCTION(BlueprintPure, Category = "EMS Addons|Autosave")
+	UFUNCTION(BlueprintPure, Category = "EMS Addons|Autosave and Checkpoints|Checkpoint", meta = (DisplayName = "Is Checkpoint Load In Progress"))
 	bool IsCheckpointLoadInProgress() const
 	{
 		// A Load Save task is an ordinary EMS load for checkpoint actors, not a checkpoint load.
@@ -547,6 +547,7 @@ private:
 	/** A load the game itself started on arrival, which Load Save reports the result of. */
 	TWeakObjectPtr<UEMSAsyncLoadGame> AdoptedLoadTask;
 	bool bSaveLoadAfterTravel = false;
+	bool bTrackedLoadFinishing = false;
 
 	/** The current slot before Load Save or Load Last Checkpoint switched away from it. Failed travel returns to it. */
 	FString SlotBeforeTravelLoad;
@@ -736,6 +737,15 @@ private:
 	/** Observes every normal EMS Save Game Actors completion. */
 	UFUNCTION()
 	void HandleEMSActorsSaved(ESaveGameMode Mode, bool bSuccess);
+	/** Deletes a slot and, on console file systems, any uncached addon custom files belonging to it. */
+	void DeleteSaveSlotData(UEMSObject& EMS, const FString& SlotName) const;
+
+	/** Detects an addon-tracked EMS load task silently ForceDestroy()-ed without a result callback. */
+	void CheckTrackedLoadTask(const UWorld* World);
+
+	/** Releases ActiveLoadTask and unbinds its completion/failure delegates. */
+	void ReleaseActiveLoadTask();
+
 	void ObserveDirectEMSSaves(UWorld* World, ELevelTick TickType, float DeltaSeconds);
 	FExpectedActorsSavedEvent TakeCompletedDirectSave(ESaveGameMode Mode);
 

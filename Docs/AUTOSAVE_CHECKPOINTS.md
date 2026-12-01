@@ -130,7 +130,7 @@ If pause stopped a streaming load, the game briefly unpauses to finish it before
 
 ### Failed and interrupted saves
 
-The addon hides incomplete slots from its menus and load nodes and tries to return to the previous slot. If the game closed mid-save, it checks for recovery on the next start and keeps the save if it finished. A single-slot setup can have no earlier save to return to.
+The addon hides incomplete slots from its menus and load nodes and tries to return to the previous slot. If the game closed mid-save, it checks for recovery on the next start and keeps the save if it finished. A single-slot setup can have no earlier save to return to; if no other valid save exists in the profile, automatic saves are still allowed so the next save can repair it.
 
 Use separate EMS users or save locations for game instances that save concurrently. Switching EMS users cancels queued addon saves. Direct EMS loads bypass the addon's incomplete-save filtering.
 
@@ -173,7 +173,7 @@ Bind these on **EMS Autosave Subsystem** before making a request. Handle an imme
 | **On Checkpoint Activated** | A checkpoint activation was accepted. Also on the checkpoint actor. |
 | **On Checkpoint Committed** | The checkpoint was saved. |
 | **On Checkpoint Loaded** / **On Checkpoint Load Failed** | A checkpoint load finished, failed, or was canceled. |
-| **On Save Loaded** / **On Save Load Failed** | A **Load Save** finished or failed. |
+| **On Save Loaded** / **On Save Load Failed** | A **Load Save** finished, failed, or was canceled. |
 
 Save events include a **Reason**, such as `Manual`, `Checkpoint`, or the value you passed to **Request Autosave** (default `Autosave`).
 
