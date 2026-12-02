@@ -575,7 +575,10 @@ AActor* AEMSActorSpawner::SpawnActorForRecord(FEMSSpawnedActorRecord Record, boo
 		return nullptr;
 	}
 
-	ApplyRecordState(SpawnedActor, Record);
+	if (bRestore)
+	{
+		ApplyRecordState(SpawnedActor, Record);
+	}
 	return SpawnedActor;
 }
 
@@ -850,11 +853,10 @@ void AEMSActorSpawner::ApplyRecordAttachment(AActor* Actor, const FEMSSpawnedAct
 	}
 	if (!Record.bAttachToSpawner)
 	{
-		if (Actor->GetAttachParentActor())
+		if (Actor->GetAttachParentActor() == this)
 		{
 			Actor->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
 		}
-		ApplyRecordState(Actor, Record);
 		return;
 	}
 
@@ -1154,6 +1156,11 @@ bool AEMSActorSpawner::LoadActorState(
 		return false;
 	}
 
+	if (!bDeferredSpawn)
+	{
+		ApplyRecordState(Actor, Record);
+	}
+
 	// Newly reconstructed actors execute ActorPreLoad before FinishSpawning,
 	// matching EMS Core. Tell the binary loader not to execute it a second time.
 	EMSAddons::PrepareActorStructProperties(Actor);
@@ -1340,10 +1347,6 @@ void AEMSActorSpawner::RestoreSpawnedActors()
 			ExistingActor = SpawnActorForRecord(Record, true);
 			bDeferredRestore = ExistingActor != nullptr;
 		}
-		else
-		{
-			ApplyRecordState(ExistingActor, Record);
-		}
 		if (!ExistingActor)
 		{
 			bRestoreHadFailure = true;
@@ -1398,6 +1401,7 @@ void AEMSActorSpawner::RestoreSpawnedActors()
 		if (bLoaded && bStillBound)
 		{
 			RestoredActorIds.Add(Record.LocalId);
+			ApplyRecordAttachment(Actor, Record);
 		}
 		else
 		{
@@ -1412,8 +1416,6 @@ void AEMSActorSpawner::RestoreSpawnedActors()
 			}
 		}
 
-		// After the binary state, which may have moved the actor.
-		ApplyRecordAttachment(Actor, Record);
 	}
 
 	// Same case for a deferred spawn whose record moved out from under the loop

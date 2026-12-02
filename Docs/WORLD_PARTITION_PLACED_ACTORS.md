@@ -13,9 +13,10 @@ Leave **Is Spatially Loaded** off. The component sets it automatically when you 
 
 ## Good to know
 
-- Actors move freely between cells and keep their identity across streaming and loads.
+- Actors move freely between cells and keep their identity across streaming and loads. **Get Placement Id** is available during **Begin Play** on recreated actors, including actors with a Blueprint-authored marker.
 - A character or physics actor also unloads when the floor under it streams out.
-- Destroying an actor during gameplay is permanent. Loading an earlier save brings it back if it was alive then.
+- When EMS is configured to load saved level data automatically at startup, the addon waits for that load before reconciling placed actors.
+- Destroying an actor during gameplay or in its own **Actor Loaded** callback records its destruction. Loading an earlier save brings it back if it was alive then.
 - Link actors with **soft references** or saved IDs. Hard references and attachments aren't reconnected after recreation.
 - Mark per-instance values for EMS saving. Put components the actor needs after recreation on its class. Saved Blueprint structs follow the EMS **Auto Save Structs** setting.
 - A recreated placed Pawn with **Auto Possess AI** set to **Placed in World** gets its default AI controller if it still lacks one.

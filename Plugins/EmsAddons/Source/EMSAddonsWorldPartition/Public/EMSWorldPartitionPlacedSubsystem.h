@@ -58,6 +58,7 @@ public:
 #endif
 
 private:
+	friend class UEMSWorldPartitionPlacedComponent;
 	static constexpr int32 MaxPlacedActorRecords = 4096;
 	TWeakObjectPtr<AEMSWorldPartitionRuntimeManager> PrimaryManager;
 	TWeakObjectPtr<UEMSObject> BoundEMSObject;

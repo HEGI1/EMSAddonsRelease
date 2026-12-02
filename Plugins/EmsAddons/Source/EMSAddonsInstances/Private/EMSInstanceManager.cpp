@@ -5,6 +5,7 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
 #include "EMSAddonsInstances.h"
+#include "EMSInstanceOwnerGuid.h"
 #include "Engine/Level.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -15,14 +16,13 @@
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
-#include "WorldPartition/ActorInstanceGuids.h"
 #include "WorldPartition/HLOD/HLODInstancedStaticMeshComponent.h"
 
 namespace
 {
 	const FName FoliagePackageName(TEXT("/Script/Foliage"));
 
-	FName MakeStableFoliageSourceName(const UFoliageType* FoliageType)
+	FName MakeStableFoliageSourceName(const UFoliageType* FoliageType, const ULevel* Level)
 	{
 		if (!FoliageType)
 		{
@@ -31,14 +31,15 @@ namespace
 
 		const FString NormalizedPath =
 			UWorld::RemovePIEPrefix(FoliageType->GetPathName());
-		if (!NormalizedPath.StartsWith(TEXT("/Memory/")))
+		const bool bEmbeddedInCell = Level && Level->GetWorldPartitionRuntimeCell() && !FoliageType->IsAsset();
+		if (!bEmbeddedInCell && !NormalizedPath.StartsWith(TEXT("/Memory/")))
 		{
 			return FName(*NormalizedPath);
 		}
 
 		// Embedded/generated foliage types can inherit the runtime-cell package in
 		// their path. The stable world + actor + local object name + mesh identity
-		// is sufficient and survives recreation of that /Memory package.
+		// is sufficient and survives recreation of the generated package.
 		return FoliageType->GetFName();
 	}
 }
@@ -163,7 +164,7 @@ void AEMSInstanceManager::CollectFoliageSources(
 			SourceId.LevelIdentity = MakeLevelIdentity(FoliageActor->GetLevel());
 			SourceId.OwnerInstanceGuid = OwnerInstanceGuid;
 			SourceId.OwnerPath = OwnerPath;
-			SourceId.SourceName = MakeStableFoliageSourceName(FoliageType);
+			SourceId.SourceName = MakeStableFoliageSourceName(FoliageType, FoliageActor->GetLevel());
 			SourceId.MeshPath = FSoftObjectPath(Mesh);
 			// Painted foliage is authored and keyed in world space, which the
 			// shared engine derives from this kind.
@@ -226,7 +227,7 @@ AActor* AEMSInstanceManager::FindSourceOwner(
 		for (AActor* Actor : Level->Actors)
 		{
 			if (IsValid(Actor)
-				&& FActorInstanceGuid::GetActorInstanceGuid(*Actor)
+				&& EMSAddonsInstances::GetOwnerInstanceGuid(*Actor)
 					== SourceId.OwnerInstanceGuid)
 			{
 				return Actor;
@@ -273,7 +274,7 @@ UInstancedStaticMeshComponent* AEMSInstanceManager::FindTemplateComponent(
 					return true;
 				}
 
-				if (MakeStableFoliageSourceName(FoliageType) == SourceId.SourceName)
+				if (MakeStableFoliageSourceName(FoliageType, FoliageActor->GetLevel()) == SourceId.SourceName)
 				{
 					FoundComponent = Info.GetComponent();
 					return false;
@@ -541,7 +542,7 @@ void AEMSInstanceManager::EnsureSavedReplacementSources(const ULevel* OnlyLevel)
 				{
 					if (IsValid(Actor))
 					{
-						const FGuid InstanceGuid = FActorInstanceGuid::GetActorInstanceGuid(*Actor);
+						const FGuid InstanceGuid = EMSAddonsInstances::GetOwnerInstanceGuid(*Actor);
 						if (InstanceGuid.IsValid())
 						{
 							OwnerIndex.Add(InstanceGuid, Actor);

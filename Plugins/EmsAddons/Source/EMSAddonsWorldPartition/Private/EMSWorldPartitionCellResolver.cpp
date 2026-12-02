@@ -6,6 +6,7 @@
 #include "Engine/World.h"
 #include "WorldPartition/WorldPartition.h"
 #include "WorldPartition/WorldPartitionRuntimeCellInterface.h"
+#include "WorldPartition/WorldPartitionRuntimeHash.h"
 #include "WorldPartition/WorldPartitionRuntimeLevelStreamingCell.h"
 #include "WorldPartition/WorldPartitionStreamingSource.h"
 
@@ -55,6 +56,11 @@ EMSAddonsWorldPartition::FEMSWorldPartitionCellCoverage EMSAddonsWorldPartition:
 	TArray<FEMSWorldPartitionCellCandidateRank> VisibleRanks;
 	TArray<const UWorldPartitionRuntimeLevelStreamingCell*> VisibleCells;
 	Ranks.Reserve(QueryCells.Num());
+	const bool bStreaming3D = !WorldPartition->RuntimeHash || WorldPartition->RuntimeHash->IsStreaming3D();
+	const auto ContainsLocation = [&Location, bStreaming3D](const FBox& Bounds)
+	{
+		return Bounds.IsValid && (bStreaming3D ? Bounds.IsInsideOrOn(Location) : Bounds.IsInsideOrOnXY(Location));
+	};
 	for (const IWorldPartitionCell* QueryCell : QueryCells)
 	{
 		const UWorldPartitionRuntimeLevelStreamingCell* Cell =
@@ -70,8 +76,7 @@ EMSAddonsWorldPartition::FEMSWorldPartitionCellCoverage EMSAddonsWorldPartition:
 		const FBox CellBounds = Cell->GetCellBounds();
 		const FBox StreamingBounds = Cell->GetStreamingBounds();
 		const FBox RankingBounds = StreamingBounds.IsValid ? StreamingBounds : CellBounds;
-		Rank.bContainsLocation = (CellBounds.IsValid && CellBounds.IsInsideOrOn(Location))
-			|| (StreamingBounds.IsValid && StreamingBounds.IsInsideOrOn(Location));
+		Rank.bContainsLocation = ContainsLocation(CellBounds) || ContainsLocation(StreamingBounds);
 		Rank.bSpatiallyLoaded = Cell->IsSpatiallyLoaded();
 		Rank.bHLOD = Cell->GetIsHLOD();
 		Rank.bHasDataLayers = Cell->HasDataLayers();

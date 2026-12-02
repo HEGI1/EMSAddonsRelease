@@ -3,6 +3,7 @@
 
 #include "Components/PrimitiveComponent.h"
 #include "Components/SceneComponent.h"
+#include "CoreGlobals.h"
 #include "EMSAddonsPhysics.h"
 #include "Engine/EngineTypes.h"
 #include "Engine/HitResult.h"
@@ -35,6 +36,39 @@ namespace
 	 * looking for.
 	 */
 	constexpr double EMSSupportProbeStartOffset = 2.0;
+
+	// Guards observing the same unload edge share the component scan. Each
+	// guard still checks the candidates' live bounds and collision responses.
+	const TArray<TWeakObjectPtr<UPrimitiveComponent>>& GetPhysicsOnlySupportCandidates(const ULevel* Level)
+	{
+		static uint64 CachedFrame = 0;
+		static TMap<TWeakObjectPtr<const ULevel>, TArray<TWeakObjectPtr<UPrimitiveComponent>>> CandidatesByLevel;
+		if (CachedFrame != GFrameCounter)
+		{
+			CandidatesByLevel.Reset();
+			CachedFrame = GFrameCounter;
+		}
+		const TWeakObjectPtr<const ULevel> Key(Level);
+		if (const auto* Cached = CandidatesByLevel.Find(Key))
+		{
+			return *Cached;
+		}
+
+		auto& Candidates = CandidatesByLevel.Add(Key);
+		for (const AActor* Actor : Level->Actors)
+		{
+			if (!IsValid(Actor)) continue;
+			for (UActorComponent* Component : Actor->GetComponents())
+			{
+				UPrimitiveComponent* Primitive = Cast<UPrimitiveComponent>(Component);
+				if (Primitive && Primitive->IsRegistered() && Primitive->GetCollisionEnabled() == ECollisionEnabled::PhysicsOnly)
+				{
+					Candidates.Add(Primitive);
+				}
+			}
+		}
+		return Candidates;
+	}
 
 	/**
 	 * How far toward the edge of a body's footprint the outer probe columns sit.
@@ -147,6 +181,7 @@ void UEMSPhysicsStreamingGuardComponent::EndPlay(const EEndPlayReason::Type EndP
 	{
 		World->GetTimerManager().ClearTimer(InitialEvaluationTimer);
 		World->GetTimerManager().ClearTimer(RelocationEvaluationTimer);
+		World->GetTimerManager().ClearTimer(StreamingEvaluationTimer);
 		World->GetTimerManager().ClearTimer(DeferredMovementHoldTimer);
 	}
 
@@ -425,15 +460,29 @@ void UEMSPhysicsStreamingGuardComponent::HandleLevelStreamingStateChanged(
 		return;
 	}
 
-	// The event's level need not own the support, so the probe decides. Nor is
-	// LoadedVisible enough on its own: the opening check can suspend an actor a
-	// tick before the cell under it finishes becoming visible, and that cell then
-	// never reports the edge again. Something loaded below is enough - falling
-	// onto it is ordinary physics, not the defect this guards against. Collision
-	// from a departing level is excluded even while still registered. A world that
-	// has finished loading below the owner and still holds nothing up is a real
-	// void, so waiting longer would only keep the body hanging forever.
-	EvaluateSuspendedSupport();
+	// Conventional sublevels have distinct gameplay-driven visibility events.
+	// Keep their immediate handoff and batch generated World Partition cells.
+	if (!StreamingLevel || !StreamingLevel->GetWorldPartitionCell())
+	{
+		EvaluateSuspendedSupport();
+		return;
+	}
+
+	const bool bVisibilityChanged = NewState == ELevelStreamingState::LoadedVisible
+		|| NewState == ELevelStreamingState::MakingInvisible
+		|| (PreviousState == ELevelStreamingState::MakingInvisible && NewState == ELevelStreamingState::LoadedNotVisible)
+		|| NewState == ELevelStreamingState::FailedToLoad;
+	if (bVisibilityChanged && !StreamingEvaluationTimer.IsValid())
+	{
+		// Many cells can complete in one streaming update. Probe after that update,
+		// with DepartingLevels reflecting all of their transitions.
+		StreamingEvaluationTimer = InWorld->GetTimerManager().SetTimerForNextTick(
+			FTimerDelegate::CreateWeakLambda(this, [this]()
+			{
+				StreamingEvaluationTimer.Invalidate();
+				EvaluateSuspendedSupport();
+			}));
+	}
 }
 
 void UEMSPhysicsStreamingGuardComponent::GatherSupportProbeColumns(
@@ -828,24 +877,20 @@ bool UEMSPhysicsStreamingGuardComponent::IsSupportedByLevel(const ULevel* Level)
 	{
 		return false;
 	}
-	for (const AActor* Actor : Level->Actors)
+	for (const TWeakObjectPtr<UPrimitiveComponent>& Candidate : GetPhysicsOnlySupportCandidates(Level))
 	{
-		if (!IsValid(Actor) || Actor == GetOwner()) continue;
-		for (UActorComponent* Component : Actor->GetComponents())
+		UPrimitiveComponent* Primitive = Candidate.Get();
+		if (!Primitive || Primitive->GetOwner() == GetOwner() || !Primitive->IsRegistered()
+			|| Primitive->GetCollisionEnabled() != ECollisionEnabled::PhysicsOnly) continue;
+		const FBox Bounds = Primitive->Bounds.GetBox();
+		for (const FEMSSupportProbeColumn& Column : Columns)
 		{
-			UPrimitiveComponent* Primitive = Cast<UPrimitiveComponent>(Component);
-			if (!Primitive || !Primitive->IsRegistered()
-				|| Primitive->GetCollisionEnabled() != ECollisionEnabled::PhysicsOnly) continue;
-			const FBox Bounds = Primitive->Bounds.GetBox();
-			for (const FEMSSupportProbeColumn& Column : Columns)
-			{
-				if (!Column.Body || Column.bCharacterCapsule
-					|| Column.Body->GetCollisionResponseToComponent(Primitive) != ECR_Block) continue;
-				const FVector End(Column.Start.X, Column.Start.Y, Column.ReachOriginZ - FMath::Max(SupportContactReach, 0.0));
-				if (!FMath::LineBoxIntersection(Bounds, Column.Start, End, End - Column.Start)) continue;
-				FHitResult Hit;
-				if (Primitive->LineTraceComponent(Hit, Column.Start, End, FCollisionQueryParams::DefaultQueryParam)) return true;
-			}
+			if (!Column.Body || Column.bCharacterCapsule || !Bounds.IsInsideOrOnXY(Column.Start)
+				|| Column.Body->GetCollisionResponseToComponent(Primitive) != ECR_Block) continue;
+			const FVector End(Column.Start.X, Column.Start.Y, Column.ReachOriginZ - FMath::Max(SupportContactReach, 0.0));
+			if (!FMath::LineBoxIntersection(Bounds, Column.Start, End, End - Column.Start)) continue;
+			FHitResult Hit;
+			if (Primitive->LineTraceComponent(Hit, Column.Start, End, FCollisionQueryParams::DefaultQueryParam)) return true;
 		}
 	}
 	return false;

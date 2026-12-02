@@ -1072,8 +1072,6 @@ bool UEMSAutosaveSubsystem::LoadLastCheckpoint()
 		return false;
 	}
 
-	ClearCheckpointPlayerPlacement();
-
 	const FEMSCheckpointRecord Current = GetCurrentCheckpoint();
 	if (!Current.IsValid())
 	{
@@ -1126,6 +1124,7 @@ bool UEMSAutosaveSubsystem::LoadLastCheckpoint()
 			return false;
 		}
 	}
+	ClearCheckpointPlayerPlacement();
 	EMSAutosaveMapTravel::NormalizeReverseLevelRedirects();
 
 	Op.LoadSlot = CheckpointSlot;

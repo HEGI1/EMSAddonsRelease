@@ -130,7 +130,7 @@ Use a regular EMS user and primary slots with the addon. EMS handles backup fall
 
 ### Pause menus
 
-**Manual Save** and **Load Save** can run from a pause menu. **Load Last Checkpoint** can run while paused when it opens another map. For a checkpoint on the current map, resume gameplay first.
+**Manual Save** and **Load Save** can run from a pause menu. **Load Last Checkpoint** can run while paused when it opens another map. For a checkpoint on the current map, resume gameplay first. If the load is refused, any player placement already waiting for a checkpoint cell can still finish.
 
 When a save starts while paused, **Is Autosave Active** stays true through pause restoration. After EMS restores pause, the addon fires **On Autosave Completed** or **On Autosave Failed**. A listener can then start a follow-up save.
 

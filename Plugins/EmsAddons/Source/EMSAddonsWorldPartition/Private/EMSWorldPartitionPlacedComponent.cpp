@@ -3,6 +3,7 @@
 
 #include "EMSAddonsWorldPartition.h"
 #include "EMSActorSaveInterface.h"
+#include "CoreGlobals.h"
 #include "Engine/Level.h"
 #include "WorldPartition/WorldPartition.h"
 #include "EMSWorldPartitionPlacedSubsystem.h"
@@ -35,7 +36,7 @@ void UEMSWorldPartitionPlacedComponent::PostDuplicate(const EDuplicateMode::Type
 	Super::PostDuplicate(DuplicateMode);
 	bLoadedPlacement = DuplicateMode == EDuplicateMode::PIE && PlacementId.IsValid();
 #if WITH_EDITOR
-	if (DuplicateMode != EDuplicateMode::PIE && !IsTemplate() && GetWorld() && !GetWorld()->IsGameWorld())
+	if (DuplicateMode != EDuplicateMode::PIE && !IsRunningCookCommandlet() && !IsTemplate() && GetWorld() && !GetWorld()->IsGameWorld())
 	{
 		PlacementId = FGuid::NewGuid();
 		EnforceNonSpatialPlacement();
@@ -49,6 +50,17 @@ void UEMSWorldPartitionPlacedComponent::OnRegister()
 #if WITH_EDITOR
 	EnforceNonSpatialPlacement();
 #endif
+	// SCS markers are created during FinishSpawning, after the subsystem maps
+	// their owner to the saved identity and before the owner can run BeginPlay.
+	if (UWorld* World = GetWorld(); World && World->IsGameWorld() && GetOwner())
+	{
+		if (const UEMSWorldPartitionPlacedSubsystem* Subsystem = World->GetSubsystem<UEMSWorldPartitionPlacedSubsystem>();
+			Subsystem && Subsystem->IsRestoringActor())
+		{
+			if (const FGuid* Id = Subsystem->LiveIds.Find(FObjectKey(GetOwner()))) SetRestoredIdentity(*Id);
+		}
+	}
+
 	// Ordinary EMS discovery must skip map originals even before BeginPlay.
 	if (IsAuthoredPlacement() && GetWorld() && GetWorld()->IsGameWorld() && GetOwner()
 		&& !bUnsupportedPlacement && GetWorld()->GetNetMode() != NM_Client
@@ -117,7 +129,7 @@ void UEMSWorldPartitionPlacedComponent::BeginPlay()
 void UEMSWorldPartitionPlacedComponent::EnforceNonSpatialPlacement()
 {
 	AActor* Owner = GetOwner();
-	if (IsTemplate() || !Owner || Owner->IsTemplate() || !GetWorld() || GetWorld()->IsGameWorld()) return;
+	if (IsRunningCookCommandlet() || IsTemplate() || !Owner || Owner->IsTemplate() || !GetWorld() || GetWorld()->IsGameWorld()) return;
 	bool bUnsupported = !GetWorld()->GetWorldPartition() || !GetWorld()->GetWorldPartition()->bEnableStreaming
 		|| Owner->GetLevel() != GetWorld()->PersistentLevel || Owner->IsInLevelInstance() || Owner->IsA<AWorldPartitionHLOD>();
 	for (const UDataLayerAsset* Layer : Owner->GetDataLayerAssets()) bUnsupported |= Layer && Layer->IsRuntime();
@@ -145,13 +157,14 @@ void UEMSWorldPartitionPlacedComponent::PostEditImport()
 
 void UEMSWorldPartitionPlacedComponent::PreSave(FObjectPreSaveContext SaveContext)
 {
-	EnforceNonSpatialPlacement();
+	if (!SaveContext.IsCooking()) EnforceNonSpatialPlacement();
 	Super::PreSave(SaveContext);
 }
 #endif
 
 FEMSPlacedComponentInstanceData::FEMSPlacedComponentInstanceData(const UEMSWorldPartitionPlacedComponent* Source)
-	: FActorComponentInstanceData(Source), PlacementId(Source->PlacementId), bLoadedPlacement(Source->bLoadedPlacement)
+	: FActorComponentInstanceData(Source), PlacementId(Source->PlacementId), bLoadedPlacement(Source->bLoadedPlacement),
+	bUnsupportedPlacement(Source->bUnsupportedPlacement)
 {
 }
 
@@ -162,6 +175,7 @@ void FEMSPlacedComponentInstanceData::ApplyToComponent(UActorComponent* Componen
 	{
 		Marker->PlacementId = PlacementId;
 		Marker->bLoadedPlacement = bLoadedPlacement;
+		Marker->bUnsupportedPlacement = bUnsupportedPlacement;
 #if WITH_EDITOR
 		Marker->EnforceNonSpatialPlacement();
 #endif

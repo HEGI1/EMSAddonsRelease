@@ -241,6 +241,7 @@ private:
 	FTimerHandle InitialEvaluationTimer;
 	FTimerHandle SuspendedEvaluationTimer;
 	FTimerHandle RelocationEvaluationTimer;
+	FTimerHandle StreamingEvaluationTimer;
 	bool bSuspended = false;
 	uint64 StreamingHoldGeneration = 0;
 	EEMSHoldReason HoldReason = EEMSHoldReason::Departure;

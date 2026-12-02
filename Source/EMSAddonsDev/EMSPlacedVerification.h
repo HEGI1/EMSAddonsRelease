@@ -11,6 +11,7 @@ class UBoxComponent;
 class UEMSWorldPartitionPlacedComponent;
 class UEMSPhysicsStreamingGuardComponent;
 class UEMSObject;
+class UInstancedStaticMeshComponent;
 class UWorldPartitionSubsystem;
 class UWorldPartitionRuntimeCell;
 
@@ -25,6 +26,8 @@ public:
 	UPROPERTY(SaveGame) int32 Health = 17;
 	UPROPERTY(SaveGame) bool bSavedGravity = true;
 	bool bGameplayDeath = false;
+	FGuid BeginPlayPlacementId;
+	virtual void BeginPlay() override;
 	virtual void ActorPreSave_Implementation() override;
 	virtual void ActorLoaded_Implementation() override;
 	virtual void EndPlay(EEndPlayReason::Type Reason) override;
@@ -60,6 +63,8 @@ private:
 	AEMSVerificationStateActor* FindPlaced() const;
 	bool VerifyAlive();
 	bool VerifyRuntime();
+	void TickInstanceAcceptance();
+	void FindInstanceSources(UInstancedStaticMeshComponent*& OutMesh, UInstancedStaticMeshComponent*& OutFoliage) const;
 	void Finish(bool bSuccess, const FString& Reason);
 	TWeakObjectPtr<UWorldPartitionSubsystem> Streaming;
 	TWeakObjectPtr<const UWorldPartitionRuntimeCell> CellA, CellB;

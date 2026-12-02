@@ -1,9 +1,11 @@
 //Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
 #include "EMSPlacedVerification.h"
 #include "Components/BoxComponent.h"
+#include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
 #include "EMSAsyncLoadGame.h"
 #include "EMSAsyncSaveGame.h"
+#include "EMSInstanceManager.h"
 #include "EMSObject.h"
 #include "EMSPluginSettings.h"
 #include "EMSPhysicsStreamingGuardComponent.h"
@@ -12,13 +14,18 @@
 #include "EMSWorldPartitionRuntimeLibrary.h"
 #include "EMSWorldPartitionRuntimeManager.h"
 #include "EMSWorldPartitionRuntimeSubsystem.h"
+#include "Engine/Level.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformTime.h"
+#include "InstancedFoliage.h"
+#include "InstancedFoliageActor.h"
 #include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
+#include "Misc/Paths.h"
 #include "WorldPartition/WorldPartition.h"
 #include "WorldPartition/WorldPartitionRuntimeHash.h"
 #include "WorldPartition/WorldPartitionSubsystem.h"
@@ -34,6 +41,15 @@ AEMSVerificationStateActor::AEMSVerificationStateActor()
 	Body->SetSimulatePhysics(true);
 	SetRootComponent(Body);
 }
+void AEMSVerificationStateActor::BeginPlay()
+{
+	Super::BeginPlay();
+	if (const auto* Placement = FindComponentByClass<UEMSWorldPartitionPlacedComponent>())
+	{
+		BeginPlayPlacementId = Placement->GetPlacementId();
+	}
+}
+
 void AEMSVerificationStateActor::ActorPreSave_Implementation() { bSavedGravity = Body->BodyInstance.bEnableGravity; }
 void AEMSVerificationStateActor::ActorLoaded_Implementation() { Body->SetEnableGravity(bSavedGravity); }
 void AEMSVerificationStateActor::EndPlay(EEndPlayReason::Type Reason)
@@ -132,6 +148,7 @@ bool AEMSPlacedVerificationController::VerifyAlive()
 {
 	AEMSVerificationStateActor* Actor = FindPlaced();
 	if (!Actor || Actor->Health != 101 || Actor->GetFName() != OriginalName
+		|| Actor->BeginPlayPlacementId != ExpectedPlacementId
 		|| Actor->GetLevel() != GetWorld()->PersistentLevel || !Actor->GetActorLocation().Equals(FVector(30000, 0, 40), 5)
 		|| !Actor->Body->IsSimulatingPhysics() || !Actor->Body->BodyInstance.bEnableGravity) return false;
 	int32 Count = 0;
@@ -144,7 +161,15 @@ void AEMSPlacedVerificationController::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 	if (!bEnabled) return;
-	if (FPlatformTime::Seconds() - Start > 90) { Finish(false, FString::Printf(TEXT("Timed out at step %d"), Step)); return; }
+	if (FPlatformTime::Seconds() - Start > 90)
+	{
+		UInstancedStaticMeshComponent* Mesh = nullptr;
+		UInstancedStaticMeshComponent* Foliage = nullptr;
+		FindInstanceSources(Mesh, Foliage);
+		Finish(false, FString::Printf(TEXT("Timed out at step %d (ISM=%d, foliage=%d)"), Step,
+			Mesh ? Mesh->GetInstanceCount() : -1, Foliage ? Foliage->GetInstanceCount() : -1));
+		return;
+	}
 	UEMSObject* EMSObject = UEMSObject::Get(this);
 	auto* Runtime = GetWorld()->GetSubsystem<UEMSWorldPartitionRuntimeSubsystem>();
 	auto* Placed = GetWorld()->GetSubsystem<UEMSWorldPartitionPlacedSubsystem>();
@@ -162,18 +187,29 @@ void AEMSPlacedVerificationController::Tick(float DeltaSeconds)
 			if (!FParse::Value(FCommandLine::Get(), TEXT("EMSPlacedUser="), User) || !User.StartsWith(TEXT("PlacedPackaged_"))) { Finish(false, TEXT("Isolated verification user is required")); return; }
 			OldUser = EMSObject->GetCurrentSaveUserName(); OldSlot = EMSObject->GetCurrentSaveGameName();
 			EMSObject->SetCurrentSaveUserName(User);
-			GetWorld()->GetWorldPartition()->RuntimeHash->ForEachStreamingCells([&](const UWorldPartitionRuntimeCell* Cell)
+			const UWorldPartitionRuntimeHash* RuntimeHash = GetWorld()->GetWorldPartition()->RuntimeHash;
+			RuntimeHash->ForEachStreamingCells([&](const UWorldPartitionRuntimeCell* Cell)
 			{
 				if (Cell->IsSpatiallyLoaded() && !Cell->GetIsHLOD() && !Cell->HasDataLayers())
 				{
-					if (Cell->GetCellBounds().IsInsideOrOn(FVector(0, 0, 200))) CellA = Cell;
-					if (Cell->GetCellBounds().IsInsideOrOn(FVector(30000, 0, 200))) CellB = Cell;
+					const FBox Bounds = Cell->GetCellBounds();
+					const auto Covers = [RuntimeHash, &Bounds](const FVector& Location)
+					{
+						return RuntimeHash->IsStreaming3D() ? Bounds.IsInsideOrOn(Location) : Bounds.IsInsideOrOnXY(Location);
+					};
+					if (Covers(FVector(0, 0, 200))) CellA = Cell;
+					if (Covers(FVector(30000, 0, 200))) CellB = Cell;
 				}
 				return true;
 			});
 			bConfigured = true;
 		}
 		if (!CellA.IsValid() || !CellB.IsValid() || !CellA->IsVisible() || !CellB->IsVisible()) return;
+		if (Case == TEXT("SaveInstances") || Case == TEXT("LoadInstances"))
+		{
+			TickInstanceAcceptance();
+			return;
+		}
 		AEMSVerificationStateActor* Actor = FindPlaced();
 		if (!Actor || !Placed->IsPlacedActorManaged(Actor)) return;
 		Initial.Reset(Actor); OriginalName = Actor->GetFName();
@@ -191,6 +227,11 @@ void AEMSPlacedVerificationController::Tick(float DeltaSeconds)
 		const TCHAR* Slot = Case == TEXT("LoadDestroyed") || Case == TEXT("LoadEarlier") ? TEXT("Destroyed") : (Case == TEXT("LoadDormant") ? TEXT("Dormant") : TEXT("Alive"));
 		if (!BeginOperation(false, Slot)) { Finish(false, TEXT("Initial load refused")); return; }
 		Step = 10; return;
+	}
+	if (Case == TEXT("SaveInstances") || Case == TEXT("LoadInstances"))
+	{
+		TickInstanceAcceptance();
+		return;
 	}
 	if (Step == 1)
 	{
@@ -250,11 +291,96 @@ void AEMSPlacedVerificationController::Tick(float DeltaSeconds)
 		Finish(Record && !Record->bDestroyed && Record->State.SavedTransform.GetLocation().Equals(FVector(30000, 0, 40), 5), TEXT("Dormant disk save retains pre-removal position"));
 	}
 }
+void AEMSPlacedVerificationController::FindInstanceSources(
+	UInstancedStaticMeshComponent*& OutMesh, UInstancedStaticMeshComponent*& OutFoliage) const
+{
+	OutMesh = nullptr;
+	OutFoliage = nullptr;
+	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+	{
+		if (!It->GetLevel()->GetWorldPartitionRuntimeCell()) continue;
+		if (It->ActorHasTag(TEXT("EMS_Packaged_ISM")))
+		{
+			OutMesh = It->FindComponentByClass<UInstancedStaticMeshComponent>();
+		}
+		if (AInstancedFoliageActor* Actor = Cast<AInstancedFoliageActor>(*It))
+		{
+			Actor->ForEachFoliageInfo([&](UFoliageType*, FFoliageInfo& Info)
+			{
+				OutFoliage = Info.GetComponent();
+				return OutFoliage == nullptr;
+			});
+		}
+	}
+}
+
+void AEMSPlacedVerificationController::TickInstanceAcceptance()
+{
+	UInstancedStaticMeshComponent* Mesh = nullptr;
+	UInstancedStaticMeshComponent* Foliage = nullptr;
+	FindInstanceSources(Mesh, Foliage);
+	if (Step == 0)
+	{
+		const auto* Manager = AEMSInstancedSourceManager::GetInstancedSourceManager(this, AEMSInstanceManager::StaticClass());
+		// Visibility is broadcast before the manager's deferred authored-baseline pass.
+		if (!Manager || !Manager->IsEMSAddonRestoreComplete() || !Mesh || !Foliage) return;
+		if (Mesh->GetOwner()->GetLevel() != Foliage->GetOwner()->GetLevel())
+		{
+			Finish(false, TEXT("The ISM and foliage fixtures must share a generated streaming cell"));
+			return;
+		}
+		if (Mesh->GetInstanceCount() != 2 || Foliage->GetInstanceCount() != 2)
+		{
+			Finish(false, TEXT("Both authored sources must start with two instances"));
+			return;
+		}
+		if (Case == TEXT("SaveInstances"))
+		{
+			if (!Mesh->RemoveInstance(0) || !Foliage->RemoveInstance(0))
+			{
+				Finish(false, TEXT("Could not remove one ISM and one foliage instance"));
+				return;
+			}
+			SourceA = FVector(1e8, 0, 200);
+			Step = 20;
+		}
+		else if (BeginOperation(false, TEXT("Instances"))) Step = 23;
+		else Finish(false, TEXT("Instance load refused"));
+		return;
+	}
+	if (Step == 20)
+	{
+		if (CellA->IsVisible() || Mesh || Foliage) return;
+		if (BeginOperation(true, TEXT("Instances"))) Step = 21;
+		else Finish(false, TEXT("Dormant instance save refused"));
+		return;
+	}
+	if ((Step == 21 || Step == 23) && !bDone) return;
+	if ((Step == 21 || Step == 23) && !bSuccess)
+	{
+		Finish(false, TEXT("Instance save or load failed"));
+		return;
+	}
+	if (Step == 21)
+	{
+		SourceA = FVector(0, 0, 200);
+		Step = 22;
+		return;
+	}
+	if (Mesh && Foliage && Mesh->GetInstanceCount() == 1 && Foliage->GetInstanceCount() == 1)
+	{
+		Finish(true, TEXT("ISM and foliage each restored exactly one surviving instance"));
+	}
+}
+
 void AEMSPlacedVerificationController::Finish(bool bPassed, const FString& Reason)
 {
 	bEnabled = false; SetActorTickEnabled(false);
 	if (bConfigured)
 		if (UEMSObject* EMSObject = UEMSObject::Get(this)) { EMSObject->SetCurrentSaveUserName(OldUser); EMSObject->SetCurrentSaveGameName(OldSlot); }
-	UE_LOG(LogTemp, Display, TEXT("EMS_PLACED_ACCEPTANCE %s Case=%s Reason=%s"), bPassed ? TEXT("PASS") : TEXT("FAIL"), *Case, *Reason);
+	const FString Result = FString::Printf(TEXT("EMS_PLACED_ACCEPTANCE %s Case=%s Reason=%s"),
+		bPassed ? TEXT("PASS") : TEXT("FAIL"), *Case, *Reason);
+	FFileHelper::SaveStringToFile(Result, *(FPaths::ProjectSavedDir() / TEXT("EMSPlacedAcceptance.txt")));
+	UE_LOG(LogTemp, Display, TEXT("%s"), *Result);
 	FPlatformMisc::RequestExitWithStatus(false, bPassed ? 0 : 1);
 }

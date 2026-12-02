@@ -14,7 +14,8 @@ It works in streamed levels and World Partition.
 
 - Playing, paused, stopped, and finished sequences restore their playback state and loop progress. Authored **Auto Play** waits for EMS startup so saved playback can take precedence.
 - To keep a cutscene paused after loading until gameplay starts it, turn off **Resume If Playing**. A finished sequence with **Pause At End** restores paused at its saved position.
-- If the sequence's actors are in an area that hasn't streamed in yet, restoration waits up to **Restore Timeout**, then restores what it can.
+- A stopped sequence that never played or evaluated a frame restores without evaluating tracks or waiting for bindings. This keeps actors with **Keep State** tracks at their restored values.
+- If playback needs to be restored and the sequence's actors haven't streamed in yet, restoration waits up to **Restore Timeout**, then restores what it can.
 - Saving and restoration run on the server or in standalone. Replication is your project's responsibility.
 
 ## Blueprint nodes
@@ -24,7 +25,7 @@ It works in streamed levels and World Partition.
 | Play forward with a loop count | **Play Looping** uses the magnitude of the current play rate. Use `-1` for forever, `0` for one play, or `N` for N repeats. |
 | Check whether restoration finished, and how | **Is EMS Addon Restore Complete**, **Get EMS Addon Restore Result** |
 
-The normal Level Sequence playback nodes still work. Use the actor as **Target** and read the result to check for success.
+The addon also saves the active loop count when you call **Play Looping** directly on the Level Sequence Player. Use the actor as **Target** when checking the restore result.
 
 ## Events
 

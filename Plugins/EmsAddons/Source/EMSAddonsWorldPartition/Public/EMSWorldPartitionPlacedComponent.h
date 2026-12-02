@@ -68,4 +68,5 @@ struct EMSADDONSWORLDPARTITION_API FEMSPlacedComponentInstanceData : public FAct
 	virtual void ApplyToComponent(UActorComponent* Component, ECacheApplyPhase Phase) override;
 	FGuid PlacementId;
 	bool bLoadedPlacement = false;
+	bool bUnsupportedPlacement = false;
 };

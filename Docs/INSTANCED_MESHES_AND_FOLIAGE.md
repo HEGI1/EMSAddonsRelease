@@ -13,7 +13,7 @@ Instances are found automatically. To exclude some, add the `EMS.IgnoreInstances
 ## Supported content
 
 - ISM and HISM components on placed actors, including in streamed levels, Level Instances, and World Partition
-- Painted Static Mesh Foliage
+- Painted Static Mesh Foliage, including embedded foliage types in packaged World Partition cells
 
 Not supported: instances on runtime-spawned actors, Actor Foliage, Landscape Grass, PCG or procedural output, GPU-only instances, and replication.
 
@@ -29,9 +29,9 @@ Store per-instance numbers, such as health or regrowth progress, with **Set Inst
 
 ## Good to know
 
-- **Replace Instance** and gameplay-value writes can be refused during World Partition startup, an EMS Level save or load, or restoration of the affected area. Try again when that work finishes.
+- **Replace Instance** and gameplay-value writes can be refused while EMS is about to load saved level data automatically at World Partition startup, during an EMS Level save or load, or during restoration of the affected area. Use **Is EMS Addon Restore Complete** to check instance restoration before changing newly streamed instances.
 - Avoid giving unique gameplay values to instances that sit exactly on top of each other; they can't always be told apart.
-- If you substantially rearrange instances in a later game version, older saved changes to them may no longer apply.
+- Packaged World Partition cells retain ISM, HISM, and foliage source identity across cell reloads. If you substantially rearrange authored instances in a later game version, older saved changes to them may no longer apply.
 - Each save can store up to 4,096 changed components or foliage types and 500,000 changes. Additions, removals, custom-data changes, and gameplay-value changes count once each. A move counts twice.
 - Each manager supports up to 4,096 generated replacement sources. Swaps using the same original source and replacement mesh share a generated source.
 - Saving runs on the server or in standalone. Replication is your project's responsibility.

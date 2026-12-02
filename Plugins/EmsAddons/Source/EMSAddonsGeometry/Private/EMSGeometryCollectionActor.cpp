@@ -1,4 +1,4 @@
-﻿//Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
+//Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
 #include "EMSGeometryCollectionActor.h"
 
 #include "Components/BillboardComponent.h"
@@ -12,8 +12,6 @@
 #include "GeometryCollection/GeometryCollection.h"
 #include "GeometryCollection/GeometryCollectionObject.h"
 #include "GeometryCollectionProxyData.h"
-#include "Physics/Experimental/PhysInterface_Chaos.h"
-#include "PhysicsProxy/GeometryCollectionPhysicsProxy.h"
 #include "TimerManager.h"
 
 #define LOCTEXT_NAMESPACE "EMSGeometryCollectionActor"
@@ -186,15 +184,38 @@ bool AEMSGeometryCollectionActor::CaptureGeometryCollectionState()
 	CapturedState.HierarchyHash = ComputeCurrentHierarchyHash();
 	CapturedState.bWasRootBroken = GeometryCollectionComponent->IsRootBroken();
 	CapturedState.PieceTransforms.Reserve(TransformCount);
+	const TManagedArray<uint8>& InternalParents = CurrentDynamicCollection->GetInternalClusterParentTypeAttribute();
+	const TArray<FTransform3f>* ComponentSpaceTransforms = nullptr;
 
 	for (int32 Index = 0; Index < TransformCount; ++Index)
 	{
 		CapturedState.PieceTransforms.Add(FTransform(CurrentDynamicCollection->GetTransform(Index)));
 
 		const int32 AuthoredParent = RestData->Parent[Index];
-		if (AuthoredParent != INDEX_NONE
-			&& (!CurrentDynamicCollection->GetHasParent(Index)
-				|| CurrentDynamicCollection->GetParent(Index) != AuthoredParent))
+		if (AuthoredParent == INDEX_NONE || CurrentDynamicCollection->GetParent(Index) == AuthoredParent)
+		{
+			continue;
+		}
+
+		const auto InternalParent = static_cast<Chaos::EInternalClusterType>(InternalParents[Index]);
+		if (InternalParent == Chaos::EInternalClusterType::Dynamic
+			|| InternalParent == Chaos::EInternalClusterType::KinematicOrStatic)
+		{
+			// A surviving Chaos cluster still holds this piece. Save the bond and
+			// express its current pose relative to the parent restored from the asset.
+			if (!ComponentSpaceTransforms)
+			{
+				ComponentSpaceTransforms = &GeometryCollectionComponent->GetComponentSpaceTransforms3f();
+			}
+			if (ComponentSpaceTransforms->Num() != TransformCount)
+			{
+				LogRestoreIssue(LOCTEXT("GeometryCapturePoseMismatch", "The component-space pose does not match the saved hierarchy."));
+				return false;
+			}
+			CapturedState.PieceTransforms[Index] = FTransform(
+				(*ComponentSpaceTransforms)[Index].GetRelativeTransform((*ComponentSpaceTransforms)[AuthoredParent]));
+		}
+		else
 		{
 			CapturedState.BrokenIndices.Add(Index);
 		}
@@ -377,61 +398,9 @@ bool AEMSGeometryCollectionActor::ApplyGameThreadState(FText& OutReason)
 
 bool AEMSGeometryCollectionActor::SynchronizePhysicsThreadState()
 {
-	FGeometryCollectionPhysicsProxy* CurrentPhysicsProxy = GeometryCollectionComponent->GetPhysicsProxy();
-	FPhysScene* PhysicsScene = GeometryCollectionComponent->GetInnerChaosScene();
-	if (!CurrentPhysicsProxy || !PhysicsScene)
-	{
-		return false;
-	}
-
-	const TSharedPtr<FGeometryCollection, ESPMode::ThreadSafe> RestData =
-		GeometryCollectionComponent->GetRestCollection() ? GeometryCollectionComponent->GetRestCollection()->GetGeometryCollection() : nullptr;
-	if (!RestData)
-	{
-		return false;
-	}
-
-	const TArray<FTransform>& SavedTransforms = PersistedState.PieceTransforms;
-	const TArray<int32>& SavedBrokenIndices = PersistedState.BrokenIndices;
-	const TArray<int32> AuthoredParents(RestData->Parent.GetData(), RestData->Parent.Num());
-
-	// ExecuteWrite takes a TFunctionRef and runs the callable inline under the
-	// scene write lock, so everything can be captured by reference.
-	bool bPhysicsCollectionUpdated = false;
-	const bool bAcquiredWriteAccess = FPhysicsCommand::ExecuteWrite(
-		PhysicsScene,
-		[
-			CurrentPhysicsProxy,
-			&SavedTransforms,
-			&SavedBrokenIndices,
-			&AuthoredParents,
-			&bPhysicsCollectionUpdated
-		]()
-		{
-			FGeometryDynamicCollection& PhysicsCollection =
-				CurrentPhysicsProxy->GetPhysicsCollection();
-			if (PhysicsCollection.GetNumTransforms() != SavedTransforms.Num())
-			{
-				return;
-			}
-
-			const TSet<int32> BrokenSet(SavedBrokenIndices);
-			for (int32 Index = 0; Index < SavedTransforms.Num(); ++Index)
-			{
-				PhysicsCollection.SetTransform(
-					Index,
-					FTransform3f(SavedTransforms[Index]));
-				PhysicsCollection.SetHasParent(
-					Index,
-					AuthoredParents.IsValidIndex(Index)
-						&& AuthoredParents[Index] != INDEX_NONE
-						&& !BrokenSet.Contains(Index));
-			}
-			PhysicsCollection.MakeDirty();
-			bPhysicsCollectionUpdated = true;
-		});
-
-	return bAcquiredWriteAccess && bPhysicsCollectionUpdated;
+	// Proxy initialization copies the prepared game-thread collection before
+	// registering with the solver. After that, the physics copy belongs to Chaos.
+	return IsPhysicsRuntimeReadyForRestore();
 }
 
 void AEMSGeometryCollectionActor::RefreshGeometryRendering()
@@ -549,7 +518,7 @@ void AEMSGeometryCollectionActor::ScheduleRestoreRetry()
 		{
 			MarkRestoreUnsafeAndFail(LOCTEXT(
 				"GeometryPhysicsSyncFailedAfterMutation",
-				"The Chaos physics collection could not be synchronized after game-thread state was applied. Simulation was disabled to prevent divergent state."));
+				"The Chaos physics proxy did not become ready after the collection was restored. Simulation was disabled to protect the restored state."));
 			return;
 		}
 		FailRestoreKeepingSavedState(LOCTEXT("GeometryRestoreTimeout", "Geometry Collection restoration timed out while waiting for runtime resources. The saved state is kept until a later restore."));

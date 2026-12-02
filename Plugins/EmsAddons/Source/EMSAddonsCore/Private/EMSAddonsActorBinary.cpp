@@ -10,11 +10,16 @@
 #include "EMSData.h"
 #include "EMSObject.h"
 #include "EMSPluginSettings.h"
+#include "EMSVersion.h"
 #include "Engine/Level.h"
+#include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
 #include "UObject/UObjectIterator.h"
+#include "WorldPartition/WorldPartition.h"
+#include "WorldPartition/WorldPartitionRuntimeLevelStreamingCell.h"
+#include "WorldPartition/WorldPartitionRuntimeHash.h"
 
 namespace
 {
@@ -113,9 +118,32 @@ bool EMSAddons::IsLevelPersistenceBusy(const UEMSObject* EMS, const ULevel* Stre
 		return false;
 	}
 
-	if (EMS->IsInitialWorldPartitionLoading())
+	// Automatic initialization can replace level state before or after an EMS
+	// task exists. Once EMS can restore cells from memory, ongoing streaming is
+	// independent of this initial load.
+	if (EMS->AutoSaveLoadWorldPartition() && !UEMSObject::SkipInitialWorldPartitionLoad()
+		&& !EMS->AlwaysAutoLoadWorldPartition())
 	{
-		return true;
+		const UWorld* World = EMS->GetWorld();
+		const UWorldPartition* Partition = World ? World->GetWorldPartition() : nullptr;
+		if (Partition && Partition->RuntimeHash
+			&& !EMS->WorldPartitionLoadComplete()
+			&& FSaveFileIntegrity::DoesSaveExist(FFileContext(0, EMS->ActorSaveFile())))
+		{
+			// A map with no generated streaming levels cannot trigger EMS's
+			// initial-load poll. Do not wait for a callback that will never run.
+			bool bCanStartInitialLoad = false;
+			Partition->RuntimeHash->ForEachStreamingCells([&bCanStartInitialLoad](const UWorldPartitionRuntimeCell* Cell)
+			{
+				bCanStartInitialLoad = Cell && !Cell->IsAlwaysLoaded()
+					&& Cell->IsA<UWorldPartitionRuntimeLevelStreamingCell>();
+				return !bCanStartInitialLoad;
+			});
+			if (bCanStartInitialLoad)
+			{
+				return true;
+			}
+		}
 	}
 
 	for (TObjectIterator<UEMSAsyncLoadGame> It; It; ++It)

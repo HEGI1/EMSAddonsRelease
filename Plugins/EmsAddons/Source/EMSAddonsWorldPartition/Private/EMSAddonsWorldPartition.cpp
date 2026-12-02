@@ -18,7 +18,10 @@ void FEMSAddonsWorldPartitionModule::StartupModule()
 	// UObject::PreSave broadcasts before AActor builds external-package descriptor
 	// tags. The marker's own PreSave can run after those tags are generated.
 	PreSaveHandle = FCoreUObjectDelegates::OnObjectPreSave.AddLambda(
-		[this](UObject* Object, FObjectPreSaveContext) { EnforcePlacement(Object); });
+		[this](UObject* Object, FObjectPreSaveContext SaveContext)
+		{
+			if (!SaveContext.IsCooking()) EnforcePlacement(Object);
+		});
 	TransactedHandle = FCoreUObjectDelegates::OnObjectTransacted.AddLambda(
 		[this](UObject* Object, const FTransactionObjectEvent&) { EnforcePlacement(Object); });
 #endif

@@ -13,6 +13,9 @@ class UEMSLevelSequencePlayer : public ULevelSequencePlayer
 
 public:
 	int32 GetCompletedLoopCount() const { return CurrentNumLoops; }
+	int32 GetRequestedLoopCount() const { return PlaybackSettings.LoopCount.Value; }
+	bool HasEvaluatedPlaybackPosition() const { return PlayPosition.GetLastRange().IsSet(); }
+	void ResetPlaybackPositionWithoutEvaluation(FFrameTime Time) { PlayPosition.Reset(Time); }
 	/** Restores direction without PlayInternal's playback/evaluation side effects. */
 	void RestorePlaybackDirection(const bool bReverse) { bReversePlayback = bReverse; }
 	DECLARE_EVENT(UEMSLevelSequencePlayer, FLoopsCompleted);

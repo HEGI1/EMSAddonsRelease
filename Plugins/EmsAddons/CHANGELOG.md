@@ -1,11 +1,23 @@
 # Changelog
 
+## 1.4.6 - 2026-12-02
+
+### Fixed
+
+- Packaged World Partition maps retain stable ISM, HISM, and foliage source identities across cell reloads and saves.
+- World Partition actors wait for automatic startup loads that can replace their saved state. Runtime spawns can proceed during unrelated cell and player operations, and 2D Spatial Hash cells cover locations above their authored content.
+- Recreated Blueprint placed actors have their placement ID during BeginPlay. Actors that destroy themselves during restoration retire their saved record, and cooked placements retain editor-authored scope restrictions.
+- Chaos Geometry Collections preserve pieces still held in a partial cluster and initialize restored simulation state before handing it to the physics thread.
+- An unstarted level sequence restores without evaluating or waiting for bindings. Loop counts from the native sequence player are saved.
+- Actor Spawner preserves fresh BeginPlay transforms and external attachments during restore. World Partition streaming guards share physics-only support scans and combine visibility updates within a frame.
+- A refused checkpoint load preserves any pending player placement. Autosave reports unsupported Easy Multi Save versions at compile time.
+
 ## 1.4.5 - 2026-12-02
 
 ### Changed
 
 - **Autosave and Checkpoints:** streamlined the subsystem around a single explicit operation state machine (`Idle`, `Saving`, `FinishingPausedSave`, `TravelingToLoadSave`, `LoadingSave`, `TravelingToLoadCheckpoint`, `LoadingCheckpoint`), using a timer to watch addon-owned tasks and reducing re-entrancy complexity without requiring any changes to Easy Multi Save.
-- **Autosave and Checkpoints:** removed **Autosave When Leaving Map**, paused-streaming auto-unpause/2-second waiting, playable `_bak0` backup continuation (EMS manages backups transparently while addon operations refuse reserved `_bak0` slot/user names), the `.ini` crash-recovery journal / unavailable-slot registry (use **Autosave Slot Count** `2` or more for mid-save crash resilience), external `Begin Play` load adoption (gate custom `Begin Play` loads with **Is Save Load In Progress** / **Is Checkpoint Load In Progress**), and legacy 1.1 checkpoint migration. [Upgrade notes](../../Docs/AUTOSAVE_CHECKPOINTS.md#upgrading-from-143)
+- **Autosave and Checkpoints:** removed **Autosave When Leaving Map**, paused-streaming auto-unpause/2-second waiting, playable `_bak0` backup continuation (EMS manages backups transparently while addon operations refuse reserved `_bak0` slot/user names), the `.ini` crash-recovery journal / unavailable-slot registry (use **Autosave Slot Count** `2` or more for mid-save crash resilience), external `Begin Play` load adoption (gate custom `Begin Play` loads with **Is Save Load In Progress** / **Is Checkpoint Load In Progress**), and legacy 1.1 checkpoint migration. See the upgrade notes in the Autosave and Checkpoints guide.
 
 ### Fixed
 

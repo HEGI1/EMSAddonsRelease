@@ -81,7 +81,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "EMS Addons|Autosave and Checkpoints|Checkpoint", meta = (DisplayName = "Reset Checkpoint"))
 	void ResetCheckpoint();
 
-	/** Returns true after this checkpoint has been committed or restored during the current play session. */
+	/** Becomes true when this checkpoint's save starts and returns to its prior value if that save fails. */
 	UFUNCTION(BlueprintPure, Category = "EMS Addons|Autosave and Checkpoints|Checkpoint", meta = (DisplayName = "Was Activated This Session"))
 	bool WasActivatedThisSession() const { return bActivatedThisSession; }
 

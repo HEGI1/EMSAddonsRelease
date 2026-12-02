@@ -380,7 +380,8 @@ void UEMSWorldPartitionPlacedSubsystem::HandleActorDestroyed(AActor* Actor)
 bool UEMSWorldPartitionPlacedSubsystem::Restore(const FEMSWorldPartitionPlacedActorRecord Record)
 {
 	const FGuid Id = Record.State.LocalId;
-	if (!CanOperate() || Record.bDestroyed || LiveActors.Contains(Id) || RejectedIds.Contains(Id)) return false;
+	if (!CanOperate() || Record.bDestroyed || LiveActors.Contains(Id) || RejectedIds.Contains(Id)
+		|| DeferredDestroyedIds.Contains(Id)) return false;
 	UClass* Class = FSpawnHelpers::ResolveSpawnClass(Record.State.ActorClass.ToString());
 	FGameObjectSaveData Data;
 	if (!Id.IsValid() || Record.ActorName.IsNone() || Record.ComponentName.IsNone()
@@ -397,7 +398,6 @@ bool UEMSWorldPartitionPlacedSubsystem::Restore(const FEMSWorldPartitionPlacedAc
 	}
 	if (!EMSAddons::ReleaseDestroyedActorName(GetWorld()->PersistentLevel, Record.ActorName)) return false;
 	TGuardValue<bool> Restoring(bRestoringActor, true);
-	TGuardValue<bool> Removing(bInternalRemoval, true);
 	FActorSpawnParameters Parameters;
 	Parameters.OverrideLevel = GetWorld()->PersistentLevel;
 	Parameters.Name = Record.ActorName;
@@ -406,7 +406,6 @@ bool UEMSWorldPartitionPlacedSubsystem::Restore(const FEMSWorldPartitionPlacedAc
 	Parameters.bDeferConstruction = true;
 	AActor* Actor = GetWorld()->SpawnActor<AActor>(Class, Record.State.SavedTransform, Parameters);
 	if (!IsValid(Actor)) return false;
-	TGuardValue<AActor*> RemovingActor(InternalRemovalActor, Actor);
 	TStrongObjectPtr<AActor> ActorScope(Actor);
 	Actor->Tags.AddUnique(EMS::SkipSaveTag);
 	Actor->Tags.Remove(EMS::PersistentTag);
@@ -593,7 +592,15 @@ void UEMSWorldPartitionPlacedSubsystem::HandlePersistentLevelLoaded(const TArray
 		bLoading = false;
 	}
 	bManagerLoadedSinceCompletion = false;
-	Reconcile();
+	if (IsEMSBusy())
+	{
+		// EMS broadcasts before marking automatic World Partition initialization complete.
+		GetWorld()->GetTimerManager().SetTimerForNextTick(this, &UEMSWorldPartitionPlacedSubsystem::Reconcile);
+	}
+	else
+	{
+		Reconcile();
+	}
 }
 
 bool UEMSWorldPartitionPlacedSubsystem::IsPlacedActorManaged(const AActor* Actor) const

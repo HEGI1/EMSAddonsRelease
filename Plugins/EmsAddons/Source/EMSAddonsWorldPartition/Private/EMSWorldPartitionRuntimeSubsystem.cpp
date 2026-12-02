@@ -406,13 +406,12 @@ AActor* UEMSWorldPartitionRuntimeSubsystem::SpawnManagedActor(
 	//EMS refuses its own operations while a save or load is in flight, and a spawn accepted
 	//here would be destroyed moments later by the load that replaces the manager's records.
 	//Refusing it is the same contract, and it tells the caller instead of losing the actor.
-	UEMSObject* EMSObject = UEMSObject::Get(GetWorld());
-	if (EMSObject && (EMSObject->IsInitialWorldPartitionLoading() || EMSObject->IsAsyncTaskActive(false)))
+	if (IsEMSBusy())
 	{
 		UE_LOG(
 			LogEMSAddonsWorldPartition,
 			Warning,
-			TEXT("Rejected a runtime actor spawn because a save or load is in progress. Wait until Is Saving Or Loading is false, or until the initial World Partition load completes. Class=%s"),
+			TEXT("Rejected a runtime actor spawn because a save or load is in progress. Wait until level persistence and World Partition initialization complete. Class=%s"),
 			*ActorClass->GetPathName());
 		return nullptr;
 	}
@@ -884,7 +883,7 @@ bool UEMSWorldPartitionRuntimeSubsystem::DoesRuntimeCellExist(const FGuid& CellG
 //record array, so this may not hold a reference into it.
 bool UEMSWorldPartitionRuntimeSubsystem::RestoreRecord(const FEMSWorldPartitionRuntimeActorRecord Record)
 {
-	if (!CanOperate() || LiveActorsById.Contains(Record.LocalId))
+	if (!CanOperate() || LiveActorsById.Contains(Record.LocalId) || DeferredDestroyedIds.Contains(Record.LocalId))
 	{
 		return false;
 	}
@@ -929,29 +928,29 @@ bool UEMSWorldPartitionRuntimeSubsystem::RestoreRecord(const FEMSWorldPartitionR
 		DiscardActor(Actor);
 		return false;
 	}
+	// Register before construction and restore callbacks can run gameplay
+	// destruction. The normal destruction handler then retires the saved record.
+	if (!RegisterLiveActor(Record.LocalId, Actor))
+	{
+		DiscardActor(Actor);
+		return false;
+	}
 	IEMSActorSaveInterface::Execute_ActorPreLoad(Actor);
 	if (!IsValid(Actor))
 	{
 		return false;
 	}
 	Actor->FinishSpawning(Record.SavedTransform, false);
-	if (!IsValid(Actor) || Actor->GetLevel() != GetWorld()->PersistentLevel)
+	if (!IsValid(Actor))
 	{
-		DiscardActor(Actor);
 		return false;
 	}
-	if (!RegisterLiveActor(Record.LocalId, Actor))
+	if (Actor->GetLevel() != GetWorld()->PersistentLevel)
 	{
-		DiscardActor(Actor);
+		DestroyActorInternally(Record.LocalId);
 		return false;
 	}
-
-	//A load callback may destroy the actor, which is the addon's own doing here.
-	const bool bPreviouslySuppressed = bSuppressGameplayDestruction;
-	bSuppressGameplayDestruction = true;
-	TGuardValue<AActor*> SuppressedActor(SuppressedDestructionActor, Actor);
 	const bool bLoaded = LoadActorState(Actor, Record.ActorBinaryData, true);
-	bSuppressGameplayDestruction = bPreviouslySuppressed;
 	const bool bStillBound = IsValid(Actor)
 		&& LiveIdsByActor.FindRef(FObjectKey(Actor)) == Record.LocalId;
 	if (!bLoaded || !bStillBound)
@@ -1193,7 +1192,14 @@ void UEMSWorldPartitionRuntimeSubsystem::HandlePersistentLevelLoaded(
 	AEMSWorldPartitionRuntimeManager* Manager = PrimaryManager.Get();
 	if (bManagerLoaded)
 	{
-		RestoreVisibleDormantRecords();
+		if (IsEMSBusy())
+		{
+			GetWorld()->GetTimerManager().SetTimerForNextTick(this, &UEMSWorldPartitionRuntimeSubsystem::Reconcile);
+		}
+		else
+		{
+			RestoreVisibleDormantRecords();
+		}
 		return;
 	}
 	if (!Manager || FActorHelpers::IsLoaded(Manager))

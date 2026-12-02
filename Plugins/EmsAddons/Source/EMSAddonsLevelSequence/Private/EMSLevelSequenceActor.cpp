@@ -277,6 +277,21 @@ bool AEMSLevelSequenceActor::CaptureLevelSequenceState()
 	CapturedState.PlayRate = Player->GetPlayRate();
 	CapturedState.bReversePlayback =
 		Player->IsReversed() != (CapturedState.PlayRate < 0.0f);
+	const UEMSLevelSequencePlayer* EMSPlayer = Cast<UEMSLevelSequencePlayer>(Player);
+	if (EMSPlayer && !bRuntimeFinished && (Player->IsPlaying() || Player->IsPaused()))
+	{
+		// Native PlayLooping can also change the loop budget of an active run
+		// without firing OnPlay again. A restored player holds only its remaining budget.
+		const int32 PreviousLoops = FMath::Max(0, RuntimeCompletedLoops - LastObservedNativeLoopCount);
+		const int32 NativeRequest = FMath::Max(-1, EMSPlayer->GetRequestedLoopCount());
+		const int32 ExpectedRequest = RuntimeRequestedLoopCount < 0
+			? -1 : FMath::Max(0, RuntimeRequestedLoopCount - PreviousLoops);
+		if (NativeRequest != ExpectedRequest)
+		{
+			RuntimeRequestedLoopCount = NativeRequest < 0
+				? -1 : static_cast<int32>(FMath::Min<int64>(MAX_int32, int64(NativeRequest) + PreviousLoops));
+		}
+	}
 	CapturedState.RequestedLoopCount = FMath::Max(-1, RuntimeRequestedLoopCount);
 	CapturedState.CompletedLoops = FMath::Max(0, RuntimeCompletedLoops);
 	CapturedState.SequenceAsset = FSoftObjectPath(GetSequence());
@@ -304,6 +319,7 @@ bool AEMSLevelSequenceActor::CaptureLevelSequenceState()
 
 	CapturedState.bHasStarted =
 		bRuntimeHasStarted
+		|| (EMSPlayer && EMSPlayer->HasEvaluatedPlaybackPosition())
 		|| CapturedState.PlaybackStatus
 			!= EEMSLevelSequencePlaybackStatus::Stopped;
 	bRuntimePlaybackActive = Player->IsPlaying() || Player->IsPaused();
@@ -445,7 +461,8 @@ bool AEMSLevelSequenceActor::IsLevelSequenceRuntimeReadyForRestore(
 		return false;
 	}
 
-	if (!AreRootPossessableBindingsReady())
+	if ((PersistedState.bHasStarted || PersistedState.PlaybackStatus != EEMSLevelSequencePlaybackStatus::Stopped)
+		&& !AreRootPossessableBindingsReady())
 	{
 		bOutWaitingForBindings = true;
 		return false;
@@ -553,12 +570,38 @@ bool AEMSLevelSequenceActor::ApplyPersistedState(FText& OutReason)
 			*LexToShortString(RangeEnd));
 	}
 
-	bApplyingRestore = true;
-	Player->StopAtCurrentTime();
-
+	TGuardValue<bool> ApplyingRestore(bApplyingRestore, true);
 	const int32 RequestedLoopCount = PersistedState.Version >= 3
 		? PersistedState.RequestedLoopCount
 		: PlaybackSettings.LoopCount.Value;
+	if (!PersistedState.bHasStarted && PersistedState.PlaybackStatus == EEMSLevelSequencePlaybackStatus::Stopped)
+	{
+		// A pristine player has no evaluation to restore. Seeking would overwrite
+		// EMS-restored properties of keep-state bindings, even at the first frame.
+		if (Player->IsPlaying() || Player->IsPaused())
+		{
+			Player->StopAtCurrentTime();
+		}
+		if (UEMSLevelSequencePlayer* EMSPlayer = Cast<UEMSLevelSequencePlayer>(Player))
+		{
+			if (bRuntimeHasStarted || EMSPlayer->HasEvaluatedPlaybackPosition() || CurrentTime.Time != TargetTime)
+			{
+				EMSPlayer->ResetPlaybackPositionWithoutEvaluation(TargetTime);
+			}
+			EMSPlayer->RestorePlaybackDirection(PersistedState.bReversePlayback);
+		}
+		Player->SetPlayRate(FMath::Abs(PersistedState.PlayRate));
+		bRuntimeHasStarted = false;
+		bRuntimePlaybackActive = false;
+		bRuntimeFinished = false;
+		RuntimeRequestedLoopCount = RequestedLoopCount;
+		RuntimeCompletedLoops = 0;
+		LastObservedNativeLoopCount = 0;
+		OutReason = FText::GetEmpty();
+		return true;
+	}
+
+	Player->StopAtCurrentTime();
 	int32 RemainingLoopCount = RequestedLoopCount;
 	if (RemainingLoopCount >= 0)
 	{
@@ -662,7 +705,6 @@ bool AEMSLevelSequenceActor::ApplyPersistedState(FText& OutReason)
 	RuntimeCompletedLoops = PersistedState.CompletedLoops;
 	const UEMSLevelSequencePlayer* EMSPlayer = Cast<UEMSLevelSequencePlayer>(Player);
 	LastObservedNativeLoopCount = EMSPlayer ? EMSPlayer->GetCompletedLoopCount() : 0;
-	bApplyingRestore = false;
 	OutReason = FText::GetEmpty();
 	return true;
 }
@@ -1306,7 +1348,8 @@ void AEMSLevelSequenceActor::HandleSequencePlayed()
 	{
 		if (!bRuntimePlaybackActive)
 		{
-			RuntimeRequestedLoopCount = PlaybackSettings.LoopCount.Value;
+			const UEMSLevelSequencePlayer* Player = Cast<UEMSLevelSequencePlayer>(GetPersistenceSequencePlayer());
+			RuntimeRequestedLoopCount = Player ? Player->GetRequestedLoopCount() : PlaybackSettings.LoopCount.Value;
 			RuntimeCompletedLoops = 0;
 			LastObservedNativeLoopCount = 0;
 		}

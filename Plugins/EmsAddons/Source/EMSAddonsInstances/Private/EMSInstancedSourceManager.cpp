@@ -1,6 +1,8 @@
 //Easy Multi Save Addons - Copyright (C) 2026 by Michael Hegemann.
 #include "EMSInstancedSourceManager.h"
 
+#include "EMSInstanceOwnerGuid.h"
+
 #include "Components/BillboardComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
@@ -307,7 +309,7 @@ bool AEMSInstancedSourceManager::BuildStableOwnerIdentity(
 		// already accounts for Level Instance context. If Unreal cannot provide it
 		// at this point, skip rather than persist under an approximate identity.
 		OutOwnerInstanceGuid =
-			FActorInstanceGuid::GetActorInstanceGuid(*SourceOwner);
+			EMSAddonsInstances::GetOwnerInstanceGuid(*SourceOwner);
 		return OutOwnerInstanceGuid.IsValid();
 	}
 

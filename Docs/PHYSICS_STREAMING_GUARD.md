@@ -17,7 +17,7 @@ Add an **EMS Physics Streaming Guard** component to other actors that simulate p
 - Only collision that blocks the actor counts as ground, including vehicles, destructibles and custom collision object channels. Triggers and other overlap-only volumes are ignored.
 - The whole body is checked, so an actor resting partly on a platform or across two cells is held if any of its ground disappears.
 - The actor is released when ground is back under it, or when the area below has finished loading and there is genuinely nothing there, so actors over a real pit still fall.
-- With World Partition, an actor is also held while any cell that isn't loaded yet has content below it. This covers large floors that reach beyond their own cell.
+- With World Partition, an actor is also held while any cell that isn't loaded yet has content below it. This covers large floors that reach beyond their own cell. Generated cell visibility changes can trigger a support recheck on the next tick.
 - Velocity is not restored after release. Forces and collisions can still move a held physics actor.
 
 ## Good to know
