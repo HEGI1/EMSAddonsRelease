@@ -141,6 +141,12 @@ private:
 	bool bActivationPending = false;
 
 	UPROPERTY(Transient)
+	bool bActivationSaving = false;
+
+	UPROPERTY(Transient)
+	bool bActivatedBeforePending = false;
+
+	UPROPERTY(Transient)
 	bool bForceSaveNextActivation = false;
 
 	/** True while collision is deliberately disabled so EMS restoration cannot activate the checkpoint. */
@@ -161,6 +167,7 @@ private:
 
 	void EnsureCheckpointId();
 	void MarkActivationPending();
+	void MarkActivationSaving();
 	void MarkActivationCommitted();
 	void MarkActivationFailed();
 	bool MatchesCheckpointRecord(const FEMSCheckpointRecord& Checkpoint) const;
@@ -185,11 +192,8 @@ private:
 	UFUNCTION()
 	void HandleEMSPlayerLoaded(const APlayerController* LoadedPlayer);
 
-	UFUNCTION()
-	void HandleCheckpointLoaded(FEMSCheckpointRecord Checkpoint);
-
-	UFUNCTION()
-	void HandleCheckpointLoadFailed(FEMSCheckpointRecord Checkpoint);
+	/** Invoked directly by UEMSAutosaveSubsystem before OnCheckpointLoaded broadcasts. */
+	void HandleCheckpointLoaded(const FEMSCheckpointRecord& Checkpoint);
 
 	UFUNCTION()
 	void HandleTriggerBeginOverlap(

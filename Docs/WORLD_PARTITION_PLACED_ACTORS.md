@@ -17,7 +17,8 @@ Leave **Is Spatially Loaded** off. The component sets it automatically when you 
 - A character or physics actor also unloads when the floor under it streams out.
 - Destroying an actor during gameplay is permanent. Loading an earlier save brings it back if it was alive then.
 - Link actors with **soft references** or saved IDs. Hard references and attachments aren't reconnected after recreation.
-- Only saved variables survive recreation. Mark per-instance values for EMS saving; extra components added only on the placed instance are not rebuilt.
+- Mark per-instance values for EMS saving. Put components the actor needs after recreation on its class. Saved Blueprint structs follow the EMS **Auto Save Structs** setting.
+- A recreated placed Pawn with **Auto Possess AI** set to **Placed in World** gets its default AI controller if it still lacks one.
 - Add an [EMS Physics Streaming Guard](PHYSICS_STREAMING_GUARD.md) in the actor's class if it needs one after recreation.
 - In **End Play**, use **Is Managed Actor Removal In Progress** to tell streaming removal apart from gameplay destruction.
 - The editor-placed state is read before **Begin Play**, so the actor's **Actor Pre Save** and **Actor Saved** events run once early. Check **Is Capturing Authored Defaults** in those events to skip anything that needs Begin Play.

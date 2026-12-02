@@ -29,4 +29,4 @@ Use the actor as **Target** and read the result to check for success.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| **Asset Mismatch Policy** | Reject | **Reject** restores only onto the saved asset. **Allow If Hierarchy Matches** also accepts a different asset with the same pieces. |
+| **Asset Mismatch Policy** | Reject | **Reject** restores only onto the saved asset. **Allow If Hierarchy Matches** also accepts a different asset with the same hierarchy and authored transforms. |

@@ -13,11 +13,11 @@ Spawned actors don't need the EMS Actor Save Interface; the spawner saves and re
 
 ## Good to know
 
-- **Spawn Actor** can return an empty actor while EMS is busy. You can spawn from the spawner's own restore events, including **On Restore Finished**.
-- Restored actors get the normal EMS load callbacks.
+- **Spawn Actor** can return an empty actor during World Partition startup, a Level save or load, or a load for the spawner's streamed level. You can spawn from the spawner's own restore events, including **On Restore Finished**.
+- Restored actors get the normal EMS load callbacks. Saved Blueprint structs on the actor and its EMS save components follow the **Auto Save Structs** setting.
 - Attachment to the spawner is restored. Re-attach spawned actors to each other in **On Actor Restored**.
 - Duplicating a spawner in the editor gives the copy a new identity. Moving it to another level keeps its identity.
-- Gameplay copies that carry a spawned actor's tags receive their own saved identity when the spawner next saves or loads. **On Actor Spawned** fires for actors created with **Spawn Actor**.
+- Gameplay copies that carry a spawned actor's tags receive their own saved identity when the spawner next saves or loads. Once adopted, they appear in **Get All Spawned Actors** and can be removed with **Destroy Spawned Actor**. **On Actor Spawned** fires for actors created with **Spawn Actor**.
 - Spawning, removal, and restoration run on the server or in standalone. Replication is your project's responsibility.
 
 ## Blueprint nodes

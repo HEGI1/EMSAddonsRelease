@@ -13,26 +13,26 @@ Get **EMS Autosave Subsystem** with **Get Game Instance Subsystem**.
 | Add a checkpoint | Place an **EMS Checkpoint** and resize its **Trigger**. It activates when the player walks in. |
 | Return to the last checkpoint | Call **Load Last Checkpoint**. |
 
-[Add your menu and loading maps to Excluded Maps](#menu-and-loading-maps). Call **Set Current Save Slot** when the player starts or selects a playthrough. Setting it on **Begin Play** can override the slot that **Load Save** selected.
+[Add your menu and loading maps to Excluded Maps](#menu-and-loading-maps). Call **Set Current Save Slot** when the player starts or selects a playthrough. Setting it on **Begin Play** can override the slot that **Load Save** selected. If your game calls EMS **Load Game Actors** on **Begin Play**, skip it while **Is Save Load In Progress** or **Is Checkpoint Load In Progress** is `true`.
 
-Enable timed or map-travel autosaves in [Settings](#settings) when you need them.
+Enable timed or post-map-load autosaves in [Settings](#settings) when you need them.
 
 ## Checkpoints
 
 1. Place an **EMS Checkpoint** in a gameplay map.
 2. Resize its **Trigger**. The trigger's center is where the player respawns.
 3. The checkpoint activates when the player enters it, or when you call **Activate Checkpoint**.
-4. Call **Load Last Checkpoint** to return. It opens the checkpoint's map if needed and places the player at the trigger center, keeping the saved rotation.
+4. Call **Load Last Checkpoint** to return. It opens the checkpoint's map if needed. After EMS loads the save, the addon places the player at the trigger center and keeps the pawn's rotation. Placement waits for the checkpoint actor if its cell is still streaming in.
 
-Use **Has Checkpoint** to decide whether to show a "Load checkpoint" option.
+Use **Has Checkpoint** to decide whether to offer the action. Handle a `false` return from **Load Last Checkpoint**, which also checks the save archives and whether a load can start.
 
-**On Checkpoint Activated** means the request was accepted. Use **On Checkpoint Committed** to confirm the save. If World Partition is starting up, the checkpoint waits until streaming is ready.
+**On Checkpoint Activated** means the request was accepted. A checkpoint can wait for World Partition startup. While it waits for its save, **Is Activation Pending** is true. **Was Activated This Session** becomes true when the checkpoint's own save starts and returns to its earlier value if the save fails. Use **On Checkpoint Committed** to confirm the write.
 
-**Trigger Once** is on by default and is remembered across save and load. Call **Reset Checkpoint** to let it fire again.
+**Trigger Once** is on by default. Keep **Level** enabled in **Save Data Flags** to save the actor's activation state. Call **Reset Checkpoint** to let it fire again.
 
 By default, checkpoints in a playthrough share one slot. Give checkpoints different **Checkpoint Slot Names** to keep separate snapshots. Names EMS cannot store and reserved backup names use the shared slot. Later autosaves and manual saves keep a reference to the current checkpoint.
 
-After a checkpoint slot is overwritten, older saves stop offering **Load Last Checkpoint** for their previous snapshot.
+After a checkpoint slot is overwritten, older saves stop offering **Load Last Checkpoint** for their previous snapshot. The checkpoint slot must have a valid primary checkpoint record. A backup of that record may describe an older activation than the current Player and Level data.
 
 Checkpoint IDs are assigned automatically. Use **Regenerate Checkpoint ID** only to fix a duplicate; changing an ID breaks references in existing saves.
 
@@ -42,7 +42,7 @@ Call **Request Autosave** at milestones such as finishing an objective. A return
 
 **Automatic Saves Require Loaded Progress** is on by default. For existing saves, it holds **Periodic Autosave** and **Autosave After Map Load** until this session loads progress or writes a save for that EMS user and profile. To resume from an existing save, load its Player data if your addon settings include Player and the slot has it. After World Partition's automatic startup Level load, use Continue to resume existing progress. The map-load trigger skips the save after waiting up to 10 seconds for progress. The periodic timer checks again on each interval.
 
-The guard applies to those two triggers. **Request Autosave**, **Manual Save**, checkpoints, and **Autosave When Leaving Map** can still save the current progress.
+The guard applies to those two triggers. **Request Autosave**, **Manual Save**, and checkpoints can still save the current progress.
 
 ### Keep several autosaves
 
@@ -73,9 +73,9 @@ Manual saves ignore **Enable Autosave**, blockers, and the minimum save interval
 3. Pass the **Slot Name** to **Load Save** and handle a `false` return immediately.
 4. If accepted, finish the menu action on **On Save Loaded** or **On Save Load Failed**.
 
-**Load Save** reopens the map even if the player is already there. Unsaved progress is lost. Save lists hide known incomplete slots and leave the current slot selection intact.
+**Load Save** reopens the map even if the player is already there. Unsaved progress is lost. Save lists leave the current slot selection intact.
 
-Use the slot name with EMS's **Get Named Slot Info** for level and player names, or **Import Save Thumbnail** for a thumbnail.
+Use the slot name with EMS's **Get Named Save Slot** for level and player names, or **Import Save Thumbnail** for a thumbnail.
 
 ### Display names
 
@@ -87,7 +87,7 @@ Keep **Slot Name** as the save identifier. **Display Name** is a localizable lab
 | Autosave | **Set Autosave Display Name** (for example the current area), or **Request Autosave → Display Name** for one save |
 | Manual | **Manual Save → Display Name**; empty uses the **Save Name** |
 
-The default label for future autosaves is session-only and survives map travel. Use **Set Save Slot Display Name** to rename an existing save. Unlabeled saves use a name derived from the slot.
+The default label for future autosaves is session-only and survives map travel. Use **Set Save Slot Display Name** to rename an existing save without changing its timestamp or EMS backup. Unlabeled saves use a name derived from the slot.
 
 ## Menu and loading maps
 
@@ -99,40 +99,52 @@ A **profile** groups the saves of one playthrough. Without setup, everything use
 
 For separate games, call **Set Current Save Slot** with a profile name such as `Game1` when the player **starts or selects** a game. Save menus then list only that profile's saves. **Get Save Profile** returns the current profile.
 
+## Upgrading from 1.4.3
+
+- **Autosave When Leaving Map** was removed. If you need a save before travel, call **Request Autosave** before opening the next map and wait for **On Autosave Completed**.
+- Use the load-in-progress checks for a custom EMS load on **Begin Play**. [Quick start](#quick-start)
+- Pass primary slots to the addon load nodes. EMS can use eligible backup files when it opens a primary slot. [EMS backups](#ems-backups)
+- A paused EMS streaming task needs gameplay to resume before it can finish. [Pause menus](#pause-menus)
+- The `.ini` crash-recovery journal was removed. Use at least two rotating autosave slots to keep an earlier save available after an abrupt process exit. [Keep several autosaves](#keep-several-autosaves)
+- If you still have a checkpoint record from 1.1, activate a checkpoint again to write a current record.
+
 ## Good to know
 
 ### Saving and loading through EMS
 
 - After a checkpoint, the current slot is the checkpoint slot. A direct EMS **Save Game Actors** call would overwrite the checkpoint, so use **Request Autosave** or **Manual Save** for later progress.
 - Loading saved progress cancels queued saves from the previous gameplay state.
-- **Carried Custom Files** copies listed EMS custom save files into each new addon save. Fetch them with **Get Custom Save** when needed.
+- **Carried Custom Files** copies slot-bound EMS custom saves from the previous slot when an addon save switches slots. Enter each custom save's **File Name** without the `.sav` extension. Entries that resolve to the same name are copied once. Use **Get Custom Save Object** to fetch them in the current slot.
 - Saving and loading run on the server or in standalone. Replication is your project's responsibility.
-- Saves and checkpoints from version 1.1 load without migration.
 - **Load Save** and **Load Last Checkpoint** honor EMS **Level Redirects**, so saves and checkpoints created before a map rename travel to and load in the renamed map.
 
 ### World Partition and level streaming
 
-For automatic streaming persistence, set EMS **Multi-Level Saving** to **Streaming** for one map or **Full** for multiple maps, and keep **Streaming Saving** enabled. Keep **Level** selected in the addon's **Save Data Flags** to save world state. When a save switches to an occupied slot in a streaming session, the addon clears that slot's old Level data so newly streamed cells use the running session's state.
+For automatic streaming persistence, set EMS **Multi-Level Saving** to **Streaming** for one map or **Full** for multiple maps, and keep **Streaming Saving** enabled. Keep **Level** selected in the addon's **Save Data Flags** to save world state. When a save switches to an occupied slot in a streaming session, the addon clears that slot's old Level data so newly streamed cells use the running session's state. With EMS automatic backups enabled, the addon backs up the old Level file when the new save will write Level data.
 
 ### EMS backups
 
-Enable **Auto Backup Previous Data** in EMS to keep the previous data when a save overwrites a file. For addon saves, this covers replaced carried files and checkpoint records. It also covers the old Level file when a save that includes **Level** switches to an occupied slot in a streaming session. A damaged primary or a retry of an incomplete addon save keeps an existing healthy backup where the addon replaces these files.
+Enable **Auto Backup Previous Data** in EMS to keep previous files when a save overwrites a slot. Before loading, the addon checks the Slot, Player, and Level files EMS may read. It refuses unreadable archives that EMS cannot recover from a backup. A valid Player or Level archive with an incompatible **Multi-Level Saving** mode is also refused.
 
-Use EMS **Get Backup Name** to get a backup's slot name, then pass it to **Load Save**. Backups are read-only and hidden from **Get Save Slots**. **Get Save Slot Details** can show a backup by name.
-
-A loaded backup continues in its primary slot's profile. Rotation with two or more autosave slots skips the primary while its backup is current. If your next save targets that primary, the addon restores the backup onto it first and replaces its newer progress. The backup's saved data and label are preserved. Select a regular EMS user before saving if the current user is a read-only backup user.
+Use a regular EMS user and primary slots with the addon. EMS handles backup fallback for those slots. On desktop, backup slot names end in `_bak0`. **Set Save Slot Display Name** preserves existing EMS backups.
 
 ### Pause menus
 
-**Manual Save**, **Load Save**, and **Load Last Checkpoint** to another map work while paused. **Load Last Checkpoint** on the current map returns `false`; unpause first.
+**Manual Save** and **Load Save** can run from a pause menu. **Load Last Checkpoint** can run while paused when it opens another map. For a checkpoint on the current map, resume gameplay first.
 
-If pause stopped a streaming load, the game briefly unpauses to finish it before running the request. It reports failure if streaming takes longer than two seconds. A save or game load already running blocks a new operation. Disable conflicting menu actions while waiting for the result.
+When a save starts while paused, **Is Autosave Active** stays true through pause restoration. After EMS restores pause, the addon fires **On Autosave Completed** or **On Autosave Failed**. A listener can then start a follow-up save.
+
+If another EMS task or active streaming prevents a save or load from starting, let it finish and try again. Resume gameplay if the pause is keeping that task from finishing.
 
 ### Failed and interrupted saves
 
-The addon hides incomplete slots from its menus and load nodes and tries to return to the previous slot. If the game closed mid-save, it checks for recovery on the next start and keeps the save if it finished. A single-slot setup can have no earlier save to return to; if no other valid save exists in the profile, automatic saves are still allowed so the next save can repair it.
+If an addon save fails or is interrupted by map travel or orderly shutdown, the addon rolls back changes to an existing target slot and its EMS backups. A new target slot is discarded. The addon returns to the previous slot if the failed slot is still selected for that EMS user.
 
-Use separate EMS users or save locations for game instances that save concurrently. Switching EMS users cancels queued addon saves. Direct EMS loads bypass the addon's incomplete-save filtering.
+**Load Save** and **Load Last Checkpoint** return `false` while a rollback is pending for the selected user. A failed same-map checkpoint load or failed map open restores the previous slot if the load's save user and target slot are still current.
+
+An abrupt process exit can interrupt a multi-file save before the addon's rollback runs. With at least two rotating autosave slots, a save targets a slot other than the current one. Keep an earlier slot available as a fallback.
+
+Use separate EMS users or save locations for game instances that save concurrently. Switching EMS users cancels queued addon saves.
 
 ### Save slot names
 
@@ -171,7 +183,7 @@ Bind these on **EMS Autosave Subsystem** before making a request. Handle an imme
 | **On Autosave Started** | An addon save is starting. |
 | **On Autosave Completed** / **On Autosave Failed** | The save finished or failed. Also covers manual and checkpoint saves. |
 | **On Checkpoint Activated** | A checkpoint activation was accepted. Also on the checkpoint actor. |
-| **On Checkpoint Committed** | The checkpoint was saved. |
+| **On Checkpoint Committed** | The checkpoint was saved. Fires after **On Autosave Completed**. |
 | **On Checkpoint Loaded** / **On Checkpoint Load Failed** | A checkpoint load finished, failed, or was canceled. |
 | **On Save Loaded** / **On Save Load Failed** | A **Load Save** finished, failed, or was canceled. |
 
@@ -186,16 +198,15 @@ Save events include a **Reason**, such as `Manual`, `Checkpoint`, or the value y
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | **Enable Autosave** | On | Allows **Request Autosave** and automatic triggers. Manual saves and checkpoints work either way. |
-| **Save Data Flags** | Player, Level | Choose at least one data group. Keep **Level** selected to save world actors. |
+| **Save Data Flags** | Player, Level | Choose at least one group for addon saves and loads. Select **Level** to save world actors and checkpoint activation state. |
 | **Excluded Maps** | Empty | Maps where the addon never saves, such as menus and loading screens. |
-| **Minimum Time Between Saves** | 5 s | Minimum gap between autosaves. `0` turns it off. Manual saves ignore it. |
+| **Minimum Time Between Saves** | 5 s | Time an autosave or checkpoint waits after a successful save. `0` turns it off. Manual saves can start without this delay. |
 | **Periodic Autosave Interval** | 0 s | Autosave on a timer. `0` turns it off. |
 | **Autosave After Map Load** | Off | Request an autosave after normal map travel. |
 | **Map Load Autosave Delay** | 1 s | Wait this long before requesting the map-load autosave. |
-| **Autosave When Leaving Map** | Off | Save just before normal map travel. Can cause a brief hitch. |
 | **Automatic Saves Require Loaded Progress** | On | Hold periodic and after-map-load autosaves when the profile has existing saves that this session has neither loaded nor written. |
 | **Autosave Slot Count** | 0 | See [Keep several autosaves](#keep-several-autosaves). |
-| **Carried Custom Files** | Empty | EMS custom save files copied into each new addon save. |
+| **Carried Custom Files** | Empty | Slot-bound EMS custom save files carried over when an addon save switches slots. |
 
 ### Checkpoint settings
 

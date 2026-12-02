@@ -8,14 +8,14 @@ Use **Spawn World Partition Runtime Actor** for spawned actors that move around 
 2. Call **Spawn World Partition Runtime Actor** at a location inside a loaded cell.
 3. Save and load with **Level** enabled on the EMS nodes. For automatic cell persistence, use the [streaming settings below](#multiple-maps-and-older-saves).
 
-The addon creates its own manager. If the spawn returns an empty actor, wait for the destination cell to load or for the current EMS operation to finish before retrying.
+The addon creates its own manager. A spawn can return an empty actor while its destination cell is loading, during World Partition startup, or during an EMS Level save or load.
 
 ## Good to know
 
 - Actors move freely between cells. Their current position decides when they unload.
 - A character or physics actor also unloads when the floor under it streams out.
 - Destroying an actor during gameplay is permanent. Loading an earlier save brings it back if it was alive then.
-- Link actors with **soft references** or saved IDs. Hard references aren't reconnected after an actor is recreated.
+- Link actors with **soft references** or saved IDs so you can resolve them after recreation. Saved Blueprint structs follow the EMS **Auto Save Structs** setting.
 - **NPCs:** set **Auto Possess AI** to **Spawned** or **Placed in World or Spawned** so restored Pawns get an AI Controller. Restart AI behavior in **Actor Loaded**.
 - In **End Play**, use **Is Managed Actor Removal In Progress** to tell streaming removal apart from gameplay destruction.
 - Up to 4,096 actors per map. HLOD and Runtime Data Layers aren't supported.

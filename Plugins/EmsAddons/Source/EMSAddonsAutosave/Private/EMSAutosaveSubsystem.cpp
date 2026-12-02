@@ -14,48 +14,36 @@
 #include "EMSMisc.h"
 #include "EMSObject.h"
 #include "EMSPaths.h"
-#include "EMSPluginSettings.h"
+#include "EMSSaveSlotMetadata.h"
 #include "EMSVersion.h"
+#include "Containers/Ticker.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
-#include "EMSSaveSlotMetadata.h"
-#include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
-#include "Misc/ConfigCacheIni.h"
-#include "Misc/Guid.h"
-#include "Misc/Paths.h"
 #include "Kismet/GameplayStatics.h"
 #include "TimerManager.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
+#include "UObject/UObjectIterator.h"
 
-namespace
+namespace EMSAutosaveSubsystemPrivate
 {
 	const FName DefaultAutosaveReason(TEXT("Autosave"));
 	const FName CheckpointAutosaveReason(TEXT("Checkpoint"));
 	const FName PeriodicAutosaveReason(TEXT("Periodic"));
 	const FName MapLoadAutosaveReason(TEXT("MapLoad"));
-	const FName ManualSaveReason(TEXT("Manual"));
 	constexpr float MapLoadAutosaveRetryDelay = 0.1f;
-	/** How long Autosave After Map Load waits for the game to load existing progress. */
 	constexpr double MaxUnloadedProgressWaitSeconds = 10.0;
 	constexpr float UnloadedProgressRetryDelay = 0.25f;
+	constexpr float TaskWatchIntervalSeconds = 0.1f;
 
 	bool IsWaitingForWorldPartitionStartup(const UEMSObject* EMS)
 	{
 		return EMS && EMS->AutoSaveLoadWorldPartition()
 			&& !UEMSObject::SkipInitialWorldPartitionLoad() && !EMS->WorldPartitionLoadComplete();
 	}
-
-	/**
-	 * An interrupted save is recovered once per game session, by the first live game instance.
-	 * Tracking live subsystems lets a new PIE session in the same Editor process recover again
-	 * once the previous session's game instances have all shut down.
-	 */
-	int32 ActiveAutosaveSubsystemCount = 0;
-	bool bInterruptedSaveChecked = false;
 }
 
 void UEMSAutosaveSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -63,31 +51,23 @@ void UEMSAutosaveSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	Super::Initialize(Collection);
 	Collection.InitializeDependency<UEMSObject>();
 	EMSAutosaveMapTravel::NormalizeReverseLevelRedirects();
-	LoadConfig();
 	bIsShuttingDown = false;
-	++ActiveAutosaveSubsystemCount;
+
+	FWorldDelegates::OnPreWorldInitialization.AddUObject(this, &UEMSAutosaveSubsystem::HandlePreWorldInit);
 	FCoreUObjectDelegates::PostLoadMapWithWorld.AddUObject(this, &UEMSAutosaveSubsystem::HandlePostLoadMap);
 	FWorldDelegates::OnWorldCleanup.AddUObject(this, &UEMSAutosaveSubsystem::HandleWorldCleanup);
+	FWorldDelegates::OnPostWorldCleanup.AddUObject(this, &UEMSAutosaveSubsystem::HandlePostWorldCleanup);
 	FWorldDelegates::OnWorldTickEnd.AddUObject(this, &UEMSAutosaveSubsystem::ObserveDirectEMSSaves);
 	if (GEngine)
 	{
 		GEngine->OnTravelFailure().AddUObject(this, &UEMSAutosaveSubsystem::HandleTravelFailure);
 	}
 
-	if (UGameInstance* GameInstance = GetGameInstance())
+	if (UEMSObject* EMS = GetEMSObject())
 	{
-		if (UEMSObject* EMS = GameInstance->GetSubsystem<UEMSObject>())
-		{
-			EMS->OnPlayerLoaded.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleEMSPlayerLoaded);
-			EMS->OnLevelLoaded.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleEMSLevelLoaded);
-			EMS->OnActorsSaved.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleEMSActorsSaved);
-		}
-	}
-
-	if (!bInterruptedSaveChecked)
-	{
-		bInterruptedSaveChecked = true;
-		RecoverInterruptedSave();
+		EMS->OnPlayerLoaded.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleEMSPlayerLoaded);
+		EMS->OnLevelLoaded.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleEMSLevelLoaded);
+		EMS->OnActorsSaved.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleEMSActorsSaved);
 	}
 
 	if (UWorld* World = GetWorld())
@@ -99,24 +79,21 @@ void UEMSAutosaveSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 void UEMSAutosaveSubsystem::Deinitialize()
 {
 	bIsShuttingDown = true;
-	CancelPausedOperation(TEXT("The save or load requested while paused was canceled because the game is shutting down."));
+	FWorldDelegates::OnPreWorldInitialization.RemoveAll(this);
 	FCoreUObjectDelegates::PostLoadMapWithWorld.RemoveAll(this);
 	FWorldDelegates::OnWorldCleanup.RemoveAll(this);
+	FWorldDelegates::OnPostWorldCleanup.RemoveAll(this);
 	FWorldDelegates::OnWorldTickEnd.RemoveAll(this);
-	ObservedDirectSaves.Reset();
 	if (GEngine)
 	{
 		GEngine->OnTravelFailure().RemoveAll(this);
 	}
 
-	if (UGameInstance* GameInstance = GetGameInstance())
+	if (UEMSObject* EMS = GetEMSObject())
 	{
-		if (UEMSObject* EMS = GameInstance->GetSubsystem<UEMSObject>())
-		{
-			EMS->OnPlayerLoaded.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleEMSPlayerLoaded);
-			EMS->OnLevelLoaded.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleEMSLevelLoaded);
-			EMS->OnActorsSaved.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleEMSActorsSaved);
-		}
+		EMS->OnPlayerLoaded.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleEMSPlayerLoaded);
+		EMS->OnLevelLoaded.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleEMSLevelLoaded);
+		EMS->OnActorsSaved.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleEMSActorsSaved);
 	}
 
 	if (UWorld* World = GetWorld())
@@ -127,55 +104,109 @@ void UEMSAutosaveSubsystem::Deinitialize()
 	{
 		PendingCheckpointActor->MarkActivationFailed();
 	}
-	if (ActiveCheckpointActor.IsValid())
+	if (Op.CheckpointActor.IsValid())
 	{
-		ActiveCheckpointActor->MarkActivationFailed();
+		Op.CheckpointActor->MarkActivationFailed();
 	}
-	// Shutting down mid-save: EMS remembers the current slot for the next start,
-	// so point it back at the last complete save. While the EMS task still runs EMS
-	// refuses the switch; the journal then lets the next start recover.
-	const bool bReturned = !bSaveActive || ReturnToPreviousSlot(ActivePreviousSlot, ActiveSaveSlot, EEMSSlotSwitch::LeaveWorld);
+
+	const bool bWasSaving = Op.IsSaving();
+	const FString PreviousSlot = Op.PreviousSlot;
+	const FString TargetSlot = Op.TargetSlot;
+	const FString SaveUser = Op.SaveUser;
+	TArray<FSaveFileSnapshot> TargetFilesBeforeSave = MoveTemp(Op.TargetFilesBeforeSave);
+
+	StopActiveTasks();
+	ClearActiveOperation();
+	if (bWasSaving)
+	{
+		RollbackFailedSave(PreviousSlot, TargetSlot, SaveUser, MoveTemp(TargetFilesBeforeSave));
+	}
+	FlushPendingRollbacks(/*bIgnoreRetryBackoff=*/true);
+
+	AutosaveBlockers.Empty();
+	ObservedDirectSaves.Reset();
+	PendingRollbacks.Reset();
+	PendingRequest.Reset();
+	PendingCheckpointActor.Reset();
+	ClearCheckpointPlayerPlacement();
+	IgnoredAddonActorsSavedCount = 0;
+	bReportedUnloadedProgressSkip = false;
+	Super::Deinitialize();
+}
+
+void UEMSAutosaveSubsystem::ClearActiveOperation(const EEMSOperationKind NextKind)
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(TaskWatchTimer);
+	}
 	if (ActiveSaveTask)
 	{
 		ActiveSaveTask->OnCompleted.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleSaveCompleted);
 		ActiveSaveTask->OnFailed.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleSaveFailed);
+		ActiveSaveTask = nullptr;
 	}
-	ReleaseActiveLoadTask();
-	AutosaveBlockers.Empty();
-	PendingRequest.Reset();
-	PendingCheckpointActor.Reset();
-	ResetActiveSaveState(bReturned);
-	CheckpointBeingLoaded = FEMSCheckpointRecord();
-	ClearCheckpointPlayerPlacement();
-	SlotBeforeTravelLoad.Reset();
-	ExpectedActorsSavedEvents.Reset();
-	bCheckpointLoadAfterTravel = false;
-	bTrackedLoadFinishing = false;
-	bReportedUnloadedProgressSkip = false;
-	SlotBeforeSameMapCheckpointLoad.Reset();
-	ResetSaveLoadState();
-	if (ActiveAutosaveSubsystemCount > 0 && --ActiveAutosaveSubsystemCount == 0)
+	if (ActiveLoadTask)
 	{
-		bInterruptedSaveChecked = false;
+		ActiveLoadTask->OnCompleted.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleLoadCompleted);
+		ActiveLoadTask->OnFailed.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleLoadFailed);
+		ActiveLoadTask = nullptr;
 	}
-	Super::Deinitialize();
+	Op.Reset();
+	Op.Kind = NextKind;
+}
+
+void UEMSAutosaveSubsystem::StopActiveTasks()
+{
+	if (ActiveSaveTask)
+	{
+		UEMSAsyncSaveGame* SaveTask = ActiveSaveTask;
+		SaveTask->OnCompleted.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleSaveCompleted);
+		SaveTask->OnFailed.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleSaveFailed);
+		ActiveSaveTask = nullptr;
+		// UEMSAutosaveSubsystem binds cleanup after UEMSObject, so UE's LIFO broadcast reaches us
+		// before UEMSObject destroys tasks. Stop our task first so EMS accepts slot switches now.
+		if (SaveTask->IsActive())
+		{
+			SaveTask->ForceDestroy();
+		}
+		else
+		{
+			if (UEMSObject* EMS = GetEMSObject())
+			{
+				EMS->GetTimerManager().ClearAllTimersForObject(SaveTask);
+			}
+			SaveTask->SetReadyToDestroy();
+		}
+	}
+
+	if (ActiveLoadTask)
+	{
+		UEMSAsyncLoadGame* LoadTask = ActiveLoadTask;
+		LoadTask->OnCompleted.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleLoadCompleted);
+		LoadTask->OnFailed.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleLoadFailed);
+		ActiveLoadTask = nullptr;
+		LoadTask->ForceDestroy();
+	}
 }
 
 bool UEMSAutosaveSubsystem::RequestAutosave(FName Reason, FText DisplayName)
 {
+	FlushPendingRollbacks();
+
 	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
 	if (!Settings
 		|| !Settings->bEnableAutosave
 		|| bIsShuttingDown
-		|| IsCheckpointLoadInProgress()
-		|| IsSaveLoadInProgress()
+		|| Op.IsCheckpointLoad()
+		|| Op.IsSaveLoad()
 		|| IsProgressLoadActive())
 	{
 		return false;
 	}
 
 	UWorld* World = GetWorld();
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
 	if (!World
 		|| !World->IsGameWorld()
 		|| World->bIsTearingDown
@@ -186,44 +217,58 @@ bool UEMSAutosaveSubsystem::RequestAutosave(FName Reason, FText DisplayName)
 		return false;
 	}
 
-	// Requests belong to the profile, not to one slot: every save moves the current slot.
+	if (IsBackupSaveUserSelected(EMS) || IsReservedSlotName(EMS->GetCurrentSaveGameName()))
+	{
+		LogMessage(TEXT("Request Autosave refused: the current EMS user or slot is a read-only backup or reserved slot."), true);
+		return false;
+	}
+
 	const FString Profile = GetSaveProfile();
 	return !Profile.IsEmpty()
-		&& QueueRequest(Reason.IsNone() ? DefaultAutosaveReason : Reason, Profile, nullptr, nullptr,
+		&& QueueRequest(
+			Reason.IsNone() ? EMSAutosaveSubsystemPrivate::DefaultAutosaveReason : Reason,
+			Profile,
+			nullptr,
+			nullptr,
 			DisplayName.IsEmptyOrWhitespace() ? AutosaveDisplayName : DisplayName);
 }
 
 bool UEMSAutosaveSubsystem::ActivateCheckpoint(AEMSCheckpoint* Checkpoint)
 {
+	FlushPendingRollbacks();
+
+	UWorld* World = GetWorld();
 	if (bIsShuttingDown
-		|| IsCheckpointLoadInProgress()
-		|| IsSaveLoadInProgress()
+		|| Op.IsCheckpointLoad()
+		|| Op.IsSaveLoad()
 		|| IsProgressLoadActive()
+		|| !World
+		|| !World->IsGameWorld()
+		|| World->bIsTearingDown
 		|| !IsValid(Checkpoint)
 		|| Checkpoint->IsActivationPending()
 		|| !EMSAddons::HasPersistenceAuthority(Checkpoint)
-		|| Checkpoint->GetWorld() != GetWorld()
+		|| Checkpoint->GetWorld() != World
 		|| !Checkpoint->CheckpointId.IsValid())
 	{
 		return false;
 	}
-	if (IsSavingExcludedOn(GetWorld(), TEXT("Checkpoint activation")))
+	if (IsSavingExcludedOn(World, TEXT("Checkpoint activation")))
 	{
 		return false;
 	}
 	if (!Checkpoint->HasUniqueCheckpointId())
 	{
-		LogMessage(FString::Printf(TEXT("Checkpoint activation rejected because ID %s is duplicated. Actor=%s"), *Checkpoint->CheckpointId.ToString(), *Checkpoint->GetPathName()), true);
+		LogMessage(FString::Printf(
+			TEXT("Checkpoint activation rejected because ID %s is duplicated. Actor=%s"),
+			*Checkpoint->CheckpointId.ToString(),
+			*Checkpoint->GetPathName()), true);
 		return false;
 	}
 
 	UEMSObject* EMS = GetEMSObject();
-	if (!EMS)
-	{
-		return false;
-	}
 	const FString Profile = GetSaveProfile();
-	if (Profile.IsEmpty())
+	if (!EMS || Profile.IsEmpty())
 	{
 		return false;
 	}
@@ -234,15 +279,14 @@ bool UEMSAutosaveSubsystem::ActivateCheckpoint(AEMSCheckpoint* Checkpoint)
 	Record.World = EMSCheckpoint::GetWorldAssetPath(Checkpoint->GetWorld());
 	Record.ActivatedAt = FDateTime::UtcNow();
 	Record.SaveSlot = ResolveSaveSlotTarget(MakeCheckpointSlotName(Profile, Checkpoint->CheckpointSlotName));
-	if (!Record.IsValid())
+	if (!Record.IsValid() || !CanWriteAddonSave(Record.SaveSlot, TEXT("Checkpoint activation")))
 	{
 		return false;
 	}
 
-	// Close re-entrancy before Blueprint callbacks can activate this actor again.
 	Checkpoint->MarkActivationPending();
 
-	// Re-entering the current checkpoint does not save again, as long as its save still exists.
+	// Re-entering the already-committed current checkpoint does not save again unless forced (Reset or repeatable).
 	const FEMSCheckpointRecord Existing = GetCurrentCheckpoint();
 	if (Existing.IsValid()
 		&& Checkpoint->MatchesCheckpointRecord(Existing)
@@ -251,17 +295,13 @@ bool UEMSAutosaveSubsystem::ActivateCheckpoint(AEMSCheckpoint* Checkpoint)
 	{
 		if (Checkpoint->bTriggerOnce)
 		{
-			// The actor may have been reconstructed by a respawn or a streamed-level
-			// lifecycle after the checkpoint save. The committed slot metadata is the
-			// durable source of truth in that case; do not let the reconstructed actor
-			// broadcast a second one-shot activation.
 			Checkpoint->MarkActivationCommitted();
 			return false;
 		}
 
 		Checkpoint->MarkActivationCommitted();
 		const TWeakObjectPtr<AEMSCheckpoint> WeakCheckpoint(Checkpoint);
-		OnCheckpointActivated.Broadcast(Record);
+		OnCheckpointActivated.Broadcast(Existing);
 		if (WeakCheckpoint.IsValid())
 		{
 			WeakCheckpoint->OnCheckpointActivated.Broadcast();
@@ -269,25 +309,23 @@ bool UEMSAutosaveSubsystem::ActivateCheckpoint(AEMSCheckpoint* Checkpoint)
 		return true;
 	}
 
-	// A checkpoint is a saved restore point by definition. The general autosave
-	// enable switch only controls Request Autosave and the automatic helper timers;
-	// it never turns a checkpoint into an event-only trigger.
-	// Queue without starting so accepted activation is observable before the EMS
-	// save begins, matching the public delegate contract.
+	// Queue first so OnCheckpointActivated always fires before OnAutosaveStarted.
 	const TWeakObjectPtr<AEMSCheckpoint> WeakCheckpoint(Checkpoint);
 	{
-		// Enqueue can notify listeners that the previous request was superseded.
-		// Defer starts from that failure callback and both activation callbacks.
 		TGuardValue<int32> DeferStart(DeferPendingSaveStartDepth, DeferPendingSaveStartDepth + 1);
-		if (!EnqueueRequest(CheckpointAutosaveReason, Profile, &Record, Checkpoint))
+		if (!EnqueueRequest(EMSAutosaveSubsystemPrivate::CheckpointAutosaveReason, Profile, &Record, Checkpoint))
 		{
 			Checkpoint->MarkActivationFailed();
 			return false;
 		}
-		OnCheckpointActivated.Broadcast(Record);
-		if (WeakCheckpoint.IsValid())
+		// Only broadcast activation if a re-entrant OnAutosaveFailed listener did not cancel or supersede it.
+		if (WeakCheckpoint.IsValid() && PendingCheckpointActor.Get() == Checkpoint)
 		{
-			WeakCheckpoint->OnCheckpointActivated.Broadcast();
+			OnCheckpointActivated.Broadcast(Record);
+			if (WeakCheckpoint.IsValid())
+			{
+				WeakCheckpoint->OnCheckpointActivated.Broadcast();
+			}
 		}
 	}
 	TryStartPendingSave();
@@ -308,9 +346,9 @@ void UEMSAutosaveSubsystem::DisassociateCheckpointActor(AEMSCheckpoint* Checkpoi
 			CancelPendingRequest(TEXT("Pending checkpoint autosave canceled because the checkpoint actor was reset."), false);
 		}
 	}
-	if (ActiveCheckpointActor.Get() == Checkpoint)
+	if (Op.CheckpointActor.Get() == Checkpoint)
 	{
-		ActiveCheckpointActor.Reset();
+		Op.CheckpointActor.Reset();
 	}
 }
 
@@ -325,7 +363,6 @@ bool UEMSAutosaveSubsystem::QueueRequest(
 	{
 		return false;
 	}
-
 	TryStartPendingSave();
 	return true;
 }
@@ -337,7 +374,7 @@ bool UEMSAutosaveSubsystem::EnqueueRequest(
 	AEMSCheckpoint* CheckpointActor,
 	const FText& DisplayName)
 {
-	const UEMSObject* EMS = UEMSObject::Get(this);
+	const UEMSObject* EMS = GetEMSObject();
 	if (!EMS || Profile.IsEmpty() || (CheckpointRecord && !IsValid(CheckpointActor)))
 	{
 		return false;
@@ -347,8 +384,7 @@ bool UEMSAutosaveSubsystem::EnqueueRequest(
 	if (PendingRequest.IsPending()
 		&& (!PendingRequest.IsForSlot(Profile)
 			|| !PendingRequest.IsForUser(EMS->GetCurrentSaveUserName())
-			|| (CheckpointRecord && PendingRequest.IsCheckpoint()
-				&& PendingCheckpointActor.Get() != CheckpointActor)))
+			|| (CheckpointRecord && PendingRequest.IsCheckpoint() && PendingCheckpointActor.Get() != CheckpointActor)))
 	{
 		CanceledReason = PendingRequest.GetReason();
 		CancelPendingRequest(TEXT("Pending autosave was superseded by a new request."), false);
@@ -361,11 +397,8 @@ bool UEMSAutosaveSubsystem::EnqueueRequest(
 	}
 
 	PendingRequest.Enqueue(Reason, Profile, CheckpointRecord, DisplayName, EMS->GetCurrentSaveUserName());
-	// Publish the replacement before user code can retry the canceled checkpoint.
-	// A nested request may supersede this one, but nothing overwrites it afterward.
 	if (!CanceledReason.IsNone())
 	{
-		bPausedOperationFailureReported |= bRunningPausedOperation;
 		OnAutosaveFailed.Broadcast(CanceledReason);
 	}
 	return true;
@@ -373,21 +406,15 @@ bool UEMSAutosaveSubsystem::EnqueueRequest(
 
 bool UEMSAutosaveSubsystem::IsStreamingSaveBlocked(const int32 SaveDataFlags) const
 {
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
 	if (!EMS || !EMSFLAG::IsLevel(SaveDataFlags) || !EMS->HasAnyLevelStreaming())
 	{
 		return false;
 	}
 
-	const bool bWorldPartitionBlocked = IsWaitingForWorldPartitionStartup(EMS);
+	const bool bWorldPartitionBlocked = EMSAutosaveSubsystemPrivate::IsWaitingForWorldPartitionStartup(EMS);
 	const bool bStreamingBlocked = !EMS->AutoSaveLoadWorldPartition() && EMS->IsLevelStreaming();
 	return bWorldPartitionBlocked || bStreamingBlocked;
-}
-
-bool UEMSAutosaveSubsystem::IsLevelStreamingBlockingSave() const
-{
-	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	return Settings && IsStreamingSaveBlocked(Settings->SaveDataFlags);
 }
 
 bool UEMSAutosaveSubsystem::IsSavingExcludedOn(const UWorld* World, const TCHAR* Operation) const
@@ -399,15 +426,15 @@ bool UEMSAutosaveSubsystem::IsSavingExcludedOn(const UWorld* World, const TCHAR*
 	}
 	if (Operation)
 	{
-		LogMessage(FString::Printf(TEXT("%s refused: %s is one of the Excluded Maps, where the addon never saves."),
-			Operation, *World->GetMapName()));
+		LogMessage(FString::Printf(
+			TEXT("%s refused: %s is one of the Excluded Maps, where the addon never saves."),
+			Operation,
+			*World->GetMapName()));
 	}
 	return true;
 }
 
-bool UEMSAutosaveSubsystem::CanStartSave(
-	const FString& RequestedProfile,
-	float& OutRetryDelay) const
+bool UEMSAutosaveSubsystem::CanStartSave(const FString& RequestedProfile, float& OutRetryDelay) const
 {
 	OutRetryDelay = -1.0f;
 	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
@@ -430,7 +457,7 @@ bool UEMSAutosaveSubsystem::CanStartSave(
 		return false;
 	}
 
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
 	if (!EMS
 		|| RequestedProfile.IsEmpty()
 		|| !GetSaveProfile().Equals(RequestedProfile, ESearchCase::IgnoreCase))
@@ -438,14 +465,15 @@ bool UEMSAutosaveSubsystem::CanStartSave(
 		return false;
 	}
 
-	// An active EMS task also blocks the slot switch the save needs.
-	if (FAsyncSaveHelpers::IsAsyncLoadTaskActive(ESaveGameMode::MODE_All, false) || EMS->IsAsyncTaskActive(false))
+	if (HasPendingRollbackForCurrentUser()
+		|| FAsyncSaveHelpers::IsAsyncLoadTaskActive(ESaveGameMode::MODE_All, false)
+		|| EMS->IsAsyncTaskActive(false))
 	{
 		OutRetryDelay = 0.1f;
 		return false;
 	}
 
-	if (IsLevelStreamingBlockingSave())
+	if (IsStreamingSaveBlocked(Settings->SaveDataFlags))
 	{
 		OutRetryDelay = 0.1f;
 		return false;
@@ -465,32 +493,23 @@ bool UEMSAutosaveSubsystem::CanStartSave(
 
 void UEMSAutosaveSubsystem::TryStartPendingSave()
 {
-	if (!PendingRequest.IsPending() || bSaveActive || DeferPendingSaveStartDepth > 0)
+	FlushPendingRollbacks();
+
+	if (!PendingRequest.IsPending() || !Op.IsIdle() || DeferPendingSaveStartDepth > 0)
 	{
 		return;
 	}
 
-	// Loading a save supersedes pending work. Streaming and automatic World Partition
-	// startup only delay it through CanStartSave.
-	if (IsCheckpointLoadInProgress()
-		|| IsSaveLoadInProgress()
-		|| IsProgressLoadActive())
+	if (IsProgressLoadActive())
 	{
 		CancelPendingRequest(TEXT("Pending autosave canceled because an EMS load started."), false);
 		return;
 	}
 
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
 	if (!EMS || !PendingRequest.IsForSlot(GetSaveProfile()) || !PendingRequest.IsForUser(EMS->GetCurrentSaveUserName()))
 	{
 		CancelPendingRequest(TEXT("Pending autosave canceled because its EMS user or save profile is no longer active."), true);
-		return;
-	}
-
-	// A Manual Save requested while paused is waiting for EMS streaming; it goes first.
-	if (PausedOperation != EEMSPausedOperation::None)
-	{
-		ScheduleRetry(0.1f);
 		return;
 	}
 
@@ -521,11 +540,16 @@ void UEMSAutosaveSubsystem::ScheduleRetry(const float DelaySeconds)
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(RetryTimer);
-		World->GetTimerManager().SetTimer(RetryTimer, this, &UEMSAutosaveSubsystem::TryStartPendingSave, FMath::Max(0.01f, DelaySeconds), false);
+		World->GetTimerManager().SetTimer(
+			RetryTimer,
+			this,
+			&UEMSAutosaveSubsystem::TryStartPendingSave,
+			FMath::Max(0.01f, DelaySeconds),
+			false);
 	}
 }
 
-void UEMSAutosaveSubsystem::StartSave(
+bool UEMSAutosaveSubsystem::StartSave(
 	FName Reason,
 	const FString& Profile,
 	const FString& TargetSlot,
@@ -536,7 +560,9 @@ void UEMSAutosaveSubsystem::StartSave(
 	const bool bBroadcastSyncFailure)
 {
 	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UWorld* World = GetWorld();
+	UEMSObject* EMS = GetEMSObject();
+
 	const auto FailBeforeStart = [this, Reason, CheckpointActor, bBroadcastSyncFailure](const TCHAR* Message)
 	{
 		if (IsValid(CheckpointActor))
@@ -549,405 +575,104 @@ void UEMSAutosaveSubsystem::StartSave(
 		}
 		if (bBroadcastSyncFailure)
 		{
-			bPausedOperationFailureReported |= bRunningPausedOperation;
 			OnAutosaveFailed.Broadcast(Reason);
 		}
 	};
 
-	if (!Settings
-		|| !EMS
-		|| TargetSlot.IsEmpty()
-		|| !GetSaveProfile().Equals(Profile, ESearchCase::IgnoreCase)
-		|| IsSavingExcludedOn(GetWorld(), TEXT("The save")))
-	{
-		FailBeforeStart(nullptr);
-		return;
-	}
-	// Nothing below may touch an EMS backup: it is read-only, and preparing the target
-	// (carried files, Level data removal, cleanup after failure) would delete its files.
-	if (!CanWriteAddonSave(TargetSlot, TEXT("The save")))
-	{
-		FailBeforeStart(nullptr);
-		return;
-	}
-
-	// Carried custom saves (and the checkpoint record) go with the progress into the
-	// target before it becomes current, so the game reads current data from it.
-	// EMS actor saves never write custom saves, so the save itself cannot overwrite them.
-	// A checkpoint slot keeps its own record until the checkpoint commits a new one.
-	const int32 SaveDataFlags = Settings->SaveDataFlags;
-	const FString PreviousSlot = EMS->GetCurrentSaveGameName();
-	FPreparedSaveTarget Prepared;
-	FString PrepError;
-	if (!PrepareSaveTarget(PreviousSlot, TargetSlot, CheckpointRecord == nullptr, false,
-		EEMSSlotSwitch::ContinueSession, Prepared, PrepError))
-	{
-		FailBeforeStart(PrepError.IsEmpty() ? nullptr : *PrepError);
-		return;
-	}
-	const FString& SaveSlot = Prepared.SaveSlot;
-	const FString& SaveUser = Prepared.SaveUser;
-	const bool bRemovedTargetLevelData = Prepared.bRemovedTargetLevelData;
-
-	// EMS unpauses a paused game when it creates the task, and only the activated
-	// task pauses it again. A task abandoned below is never activated.
-	const bool bGameWasPaused = UGameplayStatics::IsGamePaused(this);
-	ActiveSaveTask = UEMSAsyncSaveGame::AsyncSaveActors(this, SaveDataFlags);
-	if (!ActiveSaveTask)
-	{
-		if (ReturnFromAbandonedSave(PreviousSlot, SaveSlot, bRemovedTargetLevelData))
-		{
-			ClearSaveJournal();
-		}
-		if (Reason == ManualSaveReason)
-		{
-			// Manual saves are never queued; report failure only when a prior true return
-			// (paused-streaming wait) committed to delivering an event.
-			if (bBroadcastSyncFailure)
-			{
-				bPausedOperationFailureReported |= bRunningPausedOperation;
-				OnAutosaveFailed.Broadcast(Reason);
-			}
-			return;
-		}
-		// Enqueue without starting. QueueRequest would call TryStartPendingSave,
-		// which reaches StartSave again with bSaveActive still false and recurses
-		// for as long as task creation keeps failing. The retry timer is the only
-		// thing that may drive the next attempt.
-		if (!EnqueueRequest(Reason, Profile, CheckpointRecord, CheckpointActor, DisplayName))
-		{
-			// A checkpoint whose actor has gone cannot be queued again. Report it
-			// rather than letting the request disappear without a callback.
-			if (IsValid(CheckpointActor))
-			{
-				CheckpointActor->MarkActivationFailed();
-			}
-			if (bBroadcastSyncFailure)
-			{
-				bPausedOperationFailureReported |= bRunningPausedOperation;
-				OnAutosaveFailed.Broadcast(Reason);
-			}
-			return;
-		}
-		ScheduleRetry(0.1f);
-		return;
-	}
-
-	const auto RestorePauseForAbandonedTask = [this, bGameWasPaused]()
-	{
-		if (bGameWasPaused && !bSaveActive && GetWorld() && !GetWorld()->bIsTearingDown
-			&& !UGameplayStatics::IsGamePaused(this))
-		{
-			UGameplayStatics::SetGamePaused(this, true);
-		}
-	};
-
-	const bool bInPlace = SaveSlot.Equals(PreviousSlot, ESearchCase::IgnoreCase);
-	const bool bWasUnavailable = bInPlace && IsSlotUnavailable(SaveSlot);
-	bSaveActive = true;
-	bSaveTargetInFlight = true;
-	ActiveReason = Reason;
-	ActiveDisplayName = CheckpointRecord ? CheckpointRecord->DisplayName : DisplayName;
-	ActiveSaveType = CheckpointRecord ? EEMSSaveSlotType::Checkpoint : SaveType;
-	ActiveSaveSlot = SaveSlot;
-	ActiveSaveUser = SaveUser;
-	ActiveSlotInfoWriteStartSeconds = FPlatformTime::Seconds();
-	ActivePreviousSlot = PreviousSlot;
-	bActiveRequestIsCheckpoint = CheckpointRecord != nullptr;
-	ActiveCheckpoint = CheckpointRecord ? *CheckpointRecord : FEMSCheckpointRecord();
-	ActiveCheckpointActor = CheckpointActor;
-
-	UEMSAsyncSaveGame* const SaveTask = ActiveSaveTask;
-	SaveTask->OnCompleted.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleSaveCompleted);
-	SaveTask->OnFailed.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleSaveFailed);
-	OnAutosaveStarted.Broadcast(ActiveReason);
-
-	// User callbacks are arbitrary code. World cleanup can reset ActiveSaveTask,
-	// and callbacks can also switch save slots, install a blocker, or start an EMS
-	// operation before the unactivated task begins. Never activate stale work.
-	if (!bSaveActive || ActiveSaveTask != SaveTask)
-	{
-		// World cleanup owns the slot in that case; a callback that started other work leaves it to that work.
-		// Custom files may already have changed; the persisted exclusion still protects this target.
-		// A target left without its Level data is no save any more, unless it is
-		// current again (a later save writes it). EMS refuses the delete while other work runs.
-		if (bRemovedTargetLevelData)
-		{
-			if (UEMSObject* CurrentEMS = UEMSObject::Get(this);
-				CurrentEMS && CurrentEMS->GetCurrentSaveUserName().Equals(SaveUser, ESearchCase::IgnoreCase)
-				&& !CurrentEMS->GetCurrentSaveGameName().Equals(SaveSlot, ESearchCase::IgnoreCase))
-			{
-				ReturnAndDiscardFailedSave(PreviousSlot, SaveSlot);
-			}
-		}
-		RestorePauseForAbandonedTask();
-		return;
-	}
-
-	UWorld* World = GetWorld();
-	EMS = UEMSObject::Get(this);
 	if (bIsShuttingDown
+		|| !Op.IsIdle()
+		|| HasPendingRollbackForCurrentUser()
+		|| !Settings
 		|| !World
 		|| !World->IsGameWorld()
 		|| World->bIsTearingDown
 		|| !EMSAddons::HasPersistenceAuthority(World->GetNetMode())
 		|| !EMS
-		|| !EMS->GetCurrentSaveUserName().Equals(SaveUser, ESearchCase::IgnoreCase)
-		|| !EMS->GetCurrentSaveGameName().Equals(SaveSlot, ESearchCase::IgnoreCase)
-		|| EMS->IsAsyncTaskActive(false)
-		|| IsStreamingSaveBlocked(SaveDataFlags)
-		|| IsCheckpointLoadInProgress()
-		|| IsSaveLoadInProgress()
-		|| (IsAutosaveBlocked() && Reason != ManualSaveReason))
+		|| TargetSlot.IsEmpty()
+		|| !GetSaveProfile().Equals(Profile, ESearchCase::IgnoreCase)
+		|| IsSavingExcludedOn(World, TEXT("The save")))
 	{
-		const TWeakObjectPtr<AEMSCheckpoint> AbortedActor = ActiveCheckpointActor;
-		// EMS refuses the switch back while a callback's EMS task runs. Then the journal
-		// stays, so the next start returns to the previous slot.
-		const bool bReturned = ReturnFromAbandonedSave(PreviousSlot, SaveSlot, bRemovedTargetLevelData);
-		ResetActiveSaveState(bReturned);
-		RestorePauseForAbandonedTask();
-		if (AbortedActor.IsValid())
+		FailBeforeStart(nullptr);
+		return false;
+	}
+
+	const int32 SaveDataFlags = Settings->SaveDataFlags;
+	if (!HasValidSaveDataFlags(SaveDataFlags))
+	{
+		FailBeforeStart(TEXT("The save was not started because no EMS save data groups are enabled."));
+		return false;
+	}
+	if (EMS->IsAsyncTaskActive(false) || IsStreamingSaveBlocked(SaveDataFlags))
+	{
+		FailBeforeStart(TEXT("The save was not started because EMS is busy or level streaming is not ready."));
+		return false;
+	}
+
+	// Create the EMS task before touching disk or switching slots, so a busy/paused refusal leaves state untouched.
+	const bool bSaveStartedPaused = World->IsPaused();
+	ActiveSaveTask = UEMSAsyncSaveGame::AsyncSaveActors(this, SaveDataFlags);
+	if (!ActiveSaveTask)
+	{
+		if (SaveType == EEMSSaveSlotType::Manual)
 		{
-			AbortedActor->MarkActivationFailed();
-		}
-		LogMessage(TEXT("Autosave was canceled because its start callback changed the save context or EMS readiness."), true);
-		// OnAutosaveStarted already fired above, so OnAutosaveFailed always pairs with it.
-		bPausedOperationFailureReported |= bRunningPausedOperation;
-		OnAutosaveFailed.Broadcast(Reason);
-		return;
-	}
-
-	// Persist the exclusion before EMS can write, including when there is no previous slot
-	// to recover. The active subsystem still lists its in-flight target.
-	SetSlotUnavailableForUser(SaveUser, SaveSlot, true);
-	SaveTask->Activate();
-	if (bInPlace && !bWasUnavailable && ActiveSaveTask == SaveTask && !SaveTask->IsActive())
-	{
-		// EMS rejected activation before writing. Keep the existing in-place save available.
-		SetSlotUnavailableForUser(SaveUser, SaveSlot, false);
-	}
-}
-
-void UEMSAutosaveSubsystem::ResetActiveSaveState(const bool bClearJournal)
-{
-	bSaveActive = false;
-	bSaveTargetInFlight = false;
-	ActiveSaveTask = nullptr;
-	ActiveReason = NAME_None;
-	ActiveDisplayName = FText();
-	ActiveSaveType = EEMSSaveSlotType::Autosave;
-	ActiveSaveSlot.Reset();
-	ActiveSaveUser.Reset();
-	ActiveSlotInfoWriteStartSeconds = DBL_MAX;
-	ActivePreviousSlot.Reset();
-	bActiveRequestIsCheckpoint = false;
-	ActiveCheckpoint = FEMSCheckpointRecord();
-	ActiveCheckpointActor.Reset();
-	// Every end of an addon save passes here, after any switch back to the previous slot.
-	if (bClearJournal)
-	{
-		ClearSaveJournal();
-	}
-}
-
-void UEMSAutosaveSubsystem::BeginSaveJournal(const FString& TargetSlot, const FString& PreviousSlot)
-{
-	UEMSObject* EMS = UEMSObject::Get(this);
-	const FString Target = FSavePaths::ValidateSaveName(TargetSlot);
-	const FString Previous = FSavePaths::ValidateSaveName(PreviousSlot);
-	if (!EMS || Target.IsEmpty() || Target.Equals(Previous, ESearchCase::IgnoreCase))
-	{
-		// Writing the current slot again leaves no other slot to return to. It supersedes a
-		// journal whose owner has exited, but never one another running instance still owns.
-		ClearSaveJournal(EMS && !Target.IsEmpty() && !IsSaveJournalOwnedByAnotherProcess());
-		return;
-	}
-
-	InterruptedSaveUser = EMS->GetCurrentSaveUserName();
-	InterruptedSaveSlot = Target;
-	InterruptedSavePreviousSlot = Previous;
-	InterruptedSaveId = FGuid::NewGuid().ToString(EGuidFormats::Digits);
-	InterruptedSaveProcessId = static_cast<int32>(FPlatformProcess::GetCurrentProcessId());
-	PersistSaveState();
-}
-
-void UEMSAutosaveSubsystem::PersistSaveState()
-{
-	if (SaveStateWriteBatchDepth > 0)
-	{
-		bSaveStateWritePending = true;
-		return;
-	}
-	bSaveStateWritePending = false;
-	SaveConfig();
-
-	// The journal only protects a save if it reaches disk. SaveConfig reports nothing, so the
-	// write that opens a journal is read back. Platforms without a persistent config folder
-	// and locked or full disks would otherwise lose the protection without a trace.
-	static bool bReportedUnwrittenState = false;
-	if (bReportedUnwrittenState || InterruptedSaveSlot.IsEmpty())
-	{
-		return;
-	}
-	FConfigFile OnDisk;
-	OnDisk.Read(GetClass()->GetConfigName());
-	FString StoredId;
-	OnDisk.GetString(*GetClass()->GetPathName(), TEXT("InterruptedSaveId"), StoredId);
-	if (!StoredId.Equals(InterruptedSaveId, ESearchCase::IgnoreCase))
-	{
-		bReportedUnwrittenState = true;
-		LogMessage(FString::Printf(
-			TEXT("The save journal could not be written to %s. Saves still work, but a game that ends during a save cannot be recovered automatically on the next start."),
-			*GetClass()->GetConfigName()), true);
-	}
-}
-
-void UEMSAutosaveSubsystem::ClearSaveJournal(const bool bAllowForeignOwner)
-{
-	// A second instance may have read the owner's journal at startup. Its idle
-	// shutdown/reset never owns that journal, even if the owner has since died.
-	// Only completed recovery or a new save can retire a foreign journal.
-	if (!bAllowForeignOwner && InterruptedSaveProcessId != 0
-		&& static_cast<uint32>(InterruptedSaveProcessId) != FPlatformProcess::GetCurrentProcessId())
-	{
-		return;
-	}
-	if (InterruptedSaveSlot.IsEmpty() && InterruptedSavePreviousSlot.IsEmpty() && InterruptedSaveUser.IsEmpty())
-	{
-		return;
-	}
-	InterruptedSaveUser.Reset();
-	InterruptedSaveSlot.Reset();
-	InterruptedSavePreviousSlot.Reset();
-	InterruptedSaveId.Reset();
-	InterruptedSaveProcessId = 0;
-	PersistSaveState();
-}
-
-bool UEMSAutosaveSubsystem::CoversAddonSaveData(const ESaveGameMode Mode) const
-{
-	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	if (!Settings)
-	{
-		return false;
-	}
-	const ESaveTypeFlags Flags = static_cast<ESaveTypeFlags>(Settings->SaveDataFlags);
-	return Mode == ESaveGameMode::MODE_All
-		|| (Mode == ESaveGameMode::MODE_Player && !EnumHasAnyFlags(Flags, ESaveTypeFlags::SF_Level))
-		|| (Mode == ESaveGameMode::MODE_Level && !EnumHasAnyFlags(Flags, ESaveTypeFlags::SF_Player));
-}
-
-void UEMSAutosaveSubsystem::ClearJournalCompletedBy(const FExpectedActorsSavedEvent& Save, const ESaveGameMode Mode)
-{
-	// An addon save still owns its target until it ends.
-	if (Save.SlotName.IsEmpty() || !CoversAddonSaveData(Mode)
-		|| (bSaveActive && Save.SlotName.Equals(ActiveSaveSlot, ESearchCase::IgnoreCase)
-			&& Save.UserName.Equals(ActiveSaveUser, ESearchCase::IgnoreCase)))
-	{
-		return;
-	}
-
-	// A later successful EMS save of the same slot that writes all the addon's data has
-	// rewritten whatever an interrupted or failed addon save may have left half written,
-	// so the slot is complete again and the next start must not delete or hide it.
-	FScopedSaveStateWriteBatch StateBatch(*this);
-	SetSlotUnavailableForUser(Save.UserName, Save.SlotName, false);
-	if (!InterruptedSaveSlot.IsEmpty()
-		&& FSavePaths::ValidateSaveName(Save.SlotName).Equals(InterruptedSaveSlot, ESearchCase::IgnoreCase)
-		&& Save.UserName.Equals(InterruptedSaveUser, ESearchCase::IgnoreCase))
-	{
-		ClearSaveJournal(true);
-	}
-}
-
-bool UEMSAutosaveSubsystem::IsSaveJournalOwnedByAnotherProcess() const
-{
-	// A process id can be reused after exit; only this executable counts as an owner.
-	const uint32 JournalProcess = static_cast<uint32>(InterruptedSaveProcessId);
-	return JournalProcess != 0
-		&& JournalProcess != FPlatformProcess::GetCurrentProcessId()
-		&& FPlatformProcess::IsApplicationRunning(JournalProcess)
-		&& FPaths::GetBaseFilename(FPlatformProcess::GetApplicationName(JournalProcess)).Equals(
-			FPaths::GetBaseFilename(FPlatformProcess::ExecutableName(false)), ESearchCase::IgnoreCase);
-}
-
-bool UEMSAutosaveSubsystem::RecoverInterruptedSave()
-{
-	// Another game instance of this process may have written the journal since this one was created.
-	LoadConfig();
-	const FString User = InterruptedSaveUser;
-	const FString Slot = InterruptedSaveSlot;
-	const FString Previous = InterruptedSavePreviousSlot;
-	const FString SaveId = InterruptedSaveId;
-	if (Slot.IsEmpty())
-	{
-		return false;
-	}
-	UEMSObject* EMS = GetEMSObject();
-	if (!EMS)
-	{
-		return false;
-	}
-
-	// Another running instance of the game wrote this journal and may still be saving.
-	// Its slot is not interrupted; that instance clears the journal itself.
-	if (IsSaveJournalOwnedByAnotherProcess())
-	{
-		LogMessage(FString::Printf(TEXT("The save journal of %s belongs to another running instance of the game and was left alone."), *Slot));
-		return false;
-	}
-	if (!EMS->GetCurrentSaveUserName().Equals(User, ESearchCase::IgnoreCase)
-		|| !EMS->GetCurrentSaveGameName().Equals(Slot, ESearchCase::IgnoreCase))
-	{
-		// The game already moved on to another slot or user; the journal no longer applies.
-		ClearSaveJournal(true);
-		return false;
-	}
-	// The slot's metadata is the last write of a save and repeats the journal's id. A match
-	// proves the save completed and only the journal's own removal was lost, so the slot
-	// holds the newest progress and must be kept.
-	if (!SaveId.IsEmpty()
-		&& !Slot.Equals(ActiveSaveSlot, ESearchCase::IgnoreCase))
-	{
-		const UEMSSaveSlotMetadata* Metadata = ReadSlotMetadata(*EMS, Slot);
-		if (Metadata && Metadata->CompletedSaveId.Equals(SaveId, ESearchCase::IgnoreCase))
-		{
-			FScopedSaveStateWriteBatch StateBatch(*this);
-			SetSlotUnavailable(Slot, false);
-			ClearSaveJournal(true);
-			LogMessage(FString::Printf(TEXT("The save journal of %s was stale: that save had completed. The slot is kept."), *Slot));
+			FailBeforeStart(TEXT("Manual Save failed because EMS could not create a save task."));
 			return false;
 		}
-	}
-
-	// Recovery declares this target incomplete, also for a reservation this instance still holds.
-	if (Slot.Equals(ActiveSaveSlot, ESearchCase::IgnoreCase))
-	{
-		bSaveTargetInFlight = false;
-	}
-	SetSlotUnavailable(Slot, true);
-	if (Previous.IsEmpty() || !EMS->DoesSaveSlotExist(Previous) || IsSlotUnavailable(Previous))
-	{
-		LogMessage(FString::Printf(TEXT("The game ended while saving %s, which may be incomplete. There is no earlier save to continue from."), *Slot), true);
+		if (!EnqueueRequest(Reason, Profile, CheckpointRecord, CheckpointActor, DisplayName))
+		{
+			FailBeforeStart(TEXT("The save could not be requeued after EMS refused task creation."));
+			return false;
+		}
+		ScheduleRetry(0.1f);
 		return false;
 	}
 
-	EMS->SetCurrentSaveGameName(Previous);
-	if (!EMS->GetCurrentSaveGameName().Equals(Previous, ESearchCase::IgnoreCase))
+	const FString PreviousSlot = EMS->GetCurrentSaveGameName();
+	const FString SaveUser = EMS->GetCurrentSaveUserName();
+	FString SaveSlot;
+	TArray<FSaveFileSnapshot> TargetFilesBeforeSave;
+	if (!PrepareSaveTarget(PreviousSlot, TargetSlot, SaveUser, CheckpointRecord == nullptr, SaveDataFlags, SaveSlot, TargetFilesBeforeSave))
 	{
-		LogMessage(FString::Printf(TEXT("The game ended while saving %s, and EMS could not return to %s."), *Slot, *Previous), true);
+		// Task has not been activated yet; SetReadyToDestroy restores pause state cleanly if needed.
+		ActiveSaveTask->SetReadyToDestroy();
+		ActiveSaveTask = nullptr;
+		FailBeforeStart(nullptr);
 		return false;
 	}
 
-	// The slot was being overwritten, so it holds neither its old save nor a complete new one.
-	// Once the switch succeeded, later progress in Previous supersedes this journal. Do not
-	// retain a stale deletion instruction that could delete a legitimate future save of Slot.
-	DeleteSaveSlotData(*EMS, Slot);
-	const bool bDeleted = !DoesSaveSlotRemain(Slot);
-	SetSlotUnavailable(Slot, !bDeleted);
-	ClearSaveJournal(true);
-	LogMessage(FString::Printf(TEXT("The game ended while saving %s. Continuing from %s; the incomplete save %s."),
-		*Slot, *Previous, bDeleted ? TEXT("was deleted") : TEXT("could not be deleted and remains unavailable across restarts")), true);
+	Op.Kind = EEMSOperationKind::Saving;
+	Op.SaveReason = Reason;
+	Op.SaveDisplayName = CheckpointRecord ? CheckpointRecord->DisplayName : DisplayName;
+	Op.SaveType = CheckpointRecord ? EEMSSaveSlotType::Checkpoint : SaveType;
+	Op.TargetSlot = SaveSlot;
+	Op.PreviousSlot = PreviousSlot;
+	Op.SaveUser = SaveUser;
+	Op.TargetFilesBeforeSave = MoveTemp(TargetFilesBeforeSave);
+	Op.SlotInfoWriteStartSeconds = FPlatformTime::Seconds();
+	Op.bIsCheckpointSave = CheckpointRecord != nullptr;
+	Op.bSaveStartedPaused = bSaveStartedPaused;
+	Op.CheckpointToCommit = CheckpointRecord ? *CheckpointRecord : FEMSCheckpointRecord();
+	Op.CheckpointActor = CheckpointActor;
+	Op.bTaskFinishing = false;
+
+	if (CheckpointActor)
+	{
+		// Mark activated only once this checkpoint's own save owns EMS so intervening saves
+		// while queued never serialize an uncommitted Trigger Once checkpoint as spent.
+		CheckpointActor->MarkActivationSaving();
+	}
+
+	ActiveSaveTask->OnCompleted.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleSaveCompleted);
+	ActiveSaveTask->OnFailed.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleSaveFailed);
+	ActiveSaveTask->RegisterWithGameInstance(World);
+	ActiveSaveTask->Activate();
+	if (!Op.IsIdle())
+	{
+		StartTaskWatch(World);
+	}
+
+	// Broadcast after activation so EMS is already active and listeners see the committed running state.
+	OnAutosaveStarted.Broadcast(Reason);
 	return true;
 }
 
@@ -973,35 +698,25 @@ void UEMSAutosaveSubsystem::CancelPendingRequest(const FString& Message, const b
 	LogMessage(Message, true);
 	if (bBroadcastFailure && !CanceledReason.IsNone())
 	{
-		bPausedOperationFailureReported |= bRunningPausedOperation;
 		OnAutosaveFailed.Broadcast(CanceledReason);
 	}
 }
 
 bool UEMSAutosaveSubsystem::IsProgressLoadActive() const
 {
-	// With automatic World Partition startup enabled, EMS uses a Level-only
-	// task to initialize streaming. Manual Level loads require Skip Initial Load.
 	return IsGameLoadActive()
-		&& (!IsWaitingForWorldPartitionStartup(UEMSObject::Get(this)) || IsGameLoadActive(ESaveGameMode::MODE_Player));
-}
-
-void UEMSAutosaveSubsystem::CancelPendingRequestAfterEMSLoad()
-{
-	if (PendingRequest.IsPending())
-	{
-		CancelPendingRequest(TEXT("Pending autosave canceled because EMS restored saved state."), false);
-	}
+		&& (!EMSAutosaveSubsystemPrivate::IsWaitingForWorldPartitionStartup(GetEMSObject()) || IsGameLoadActive(ESaveGameMode::MODE_Player));
 }
 
 void UEMSAutosaveSubsystem::RefreshCheckpointActorsFromSaveData()
 {
-	if (!GetWorld())
+	UWorld* World = GetWorld();
+	if (!World || World->bIsTearingDown)
 	{
 		return;
 	}
 
-	for (TActorIterator<AEMSCheckpoint> It(GetWorld()); It; ++It)
+	for (TActorIterator<AEMSCheckpoint> It(World); It; ++It)
 	{
 		It->RefreshTriggerCollisionFromSaveData(this);
 	}
@@ -1009,317 +724,223 @@ void UEMSAutosaveSubsystem::RefreshCheckpointActorsFromSaveData()
 
 void UEMSAutosaveSubsystem::HandleSaveCompleted()
 {
-	const FName CompletedReason = ActiveReason;
-	const FString CompletedSlot = ActiveSaveSlot;
-	const FString CompletedUser = ActiveSaveUser;
-	const FString PreviousSlot = ActivePreviousSlot;
-	const FText CompletedDisplayName = ActiveDisplayName;
-	const EEMSSaveSlotType CompletedSaveType = ActiveSaveType;
-	const bool bCheckpointSave = bActiveRequestIsCheckpoint;
-	const FEMSCheckpointRecord CompletedCheckpoint = ActiveCheckpoint;
-	const TWeakObjectPtr<AEMSCheckpoint> CompletedActor = ActiveCheckpointActor;
-
-	UEMSObject* EMS = UEMSObject::Get(this);
-	if (!EMS || !EMS->GetCurrentSaveUserName().Equals(CompletedUser, ESearchCase::IgnoreCase)
-		|| !EMS->GetCurrentSaveGameName().Equals(CompletedSlot, ESearchCase::IgnoreCase))
+	if (!Op.IsSaving())
 	{
-		ExpectedActorsSavedEvents.Add({ CompletedSlot, CompletedUser, false, true });
-		ResetActiveSaveState();
-		if (CompletedActor.IsValid())
-		{
-			CompletedActor->MarkActivationFailed();
-		}
-		LogMessage(TEXT("Autosave completed after the current EMS save slot changed; its metadata was not written."), true);
-		bPausedOperationFailureReported |= bRunningPausedOperation;
-		OnAutosaveFailed.Broadcast(CompletedReason);
 		return;
 	}
 
-	// Metadata is the completion proof recovery reads from disk. Write it only after
-	// the checkpoint record is durable too, or a failed commit could look complete
-	// after a crash (or when EMS refuses the rollback to the previous slot).
-	bool bCommitted = HasWrittenActiveSlotInfo();
-	UEMSCheckpointSaveGame* CommittedCheckpointSave = nullptr;
-	bool bPreviousHasCheckpoint = false;
-	FEMSCheckpointRecord PreviousCheckpointRecord;
-	FGuid PreviousSaveGeneration;
-	FGuid PreviousCheckpointGeneration;
-	if (bCommitted && bCheckpointSave)
+	const FName CompletedReason = Op.SaveReason;
+	const FString CompletedSlot = Op.TargetSlot;
+	const FString CompletedUser = Op.SaveUser;
+	const FString PreviousSlot = Op.PreviousSlot;
+	const FText CompletedDisplayName = Op.SaveDisplayName;
+	const EEMSSaveSlotType CompletedSaveType = Op.SaveType;
+	const double WriteStartSeconds = Op.SlotInfoWriteStartSeconds;
+	const bool bCheckpointSave = Op.bIsCheckpointSave;
+	const FEMSCheckpointRecord CompletedCheckpoint = Op.CheckpointToCommit;
+	const TWeakObjectPtr<AEMSCheckpoint> CompletedActor = Op.CheckpointActor;
+	TArray<FSaveFileSnapshot> TargetFilesBeforeSave = MoveTemp(Op.TargetFilesBeforeSave);
+
+	ClearActiveOperation(Op.bSaveStartedPaused ? EEMSOperationKind::FinishingPausedSave : EEMSOperationKind::Idle);
+	// UEMSAsyncSaveGame broadcasts EMS->OnActorsSaved right after OnCompleted returns.
+	++IgnoredAddonActorsSavedCount;
+
+	UEMSObject* EMS = GetEMSObject();
+	if (!IsCurrentSaveContext(EMS, CompletedSlot, CompletedUser))
 	{
-		UEMSCheckpointSaveGame* CheckpointSave = ResolveCheckpointSave(CompletedSlot);
-		if (CheckpointSave)
-		{
-			bPreviousHasCheckpoint = CheckpointSave->bHasCheckpoint;
-			PreviousCheckpointRecord = CheckpointSave->LatestCheckpoint;
-			PreviousSaveGeneration = CheckpointSave->SaveGeneration;
-			PreviousCheckpointGeneration = CheckpointSave->CheckpointGeneration;
-		}
-		bCommitted = CommitCheckpoint(CompletedCheckpoint, CompletedSlot);
-		CommittedCheckpointSave = bCommitted ? CheckpointSave : nullptr;
-	}
-	bCommitted = bCommitted && WriteSaveSlotMetadata(CompletedSlot, CompletedDisplayName, CompletedSaveType, true);
-	if (!bCommitted && CommittedCheckpointSave)
-	{
-		// The record is durable but the save is not complete. When EMS refuses the return to
-		// the previous slot, later saves would carry this failed checkpoint along instead of
-		// the progress's real one, so the record written above is undone.
-		CommittedCheckpointSave->bHasCheckpoint = bPreviousHasCheckpoint;
-		CommittedCheckpointSave->LatestCheckpoint = PreviousCheckpointRecord;
-		CommittedCheckpointSave->SaveGeneration = PreviousSaveGeneration;
-		CommittedCheckpointSave->CheckpointGeneration = PreviousCheckpointGeneration;
-		const bool bReverted = bPreviousHasCheckpoint
-			? SaveCustomWithoutSlotInfoStamp(*EMS, CommittedCheckpointSave)
-			: DeleteCustomSaveFile(*EMS, CompletedSlot, CommittedCheckpointSave->SaveGameName);
-		if (!bReverted)
-		{
-			LogMessage(TEXT("The incomplete checkpoint's record could not be reverted on disk; its slot stays unavailable."), true);
-		}
-	}
-	if (bCommitted)
-	{
-		// The exclusion and the journal end together; one config write covers both.
-		{
-			FScopedSaveStateWriteBatch StateBatch(*this);
-			SetSlotUnavailable(CompletedSlot, false);
-			ResetActiveSaveState();
-		}
-		LastSuccessfulSaveSeconds = FPlatformTime::Seconds();
-		MarkSessionProgressCurrent();
-		// UEMSAsyncSaveGame broadcasts OnActorsSaved immediately after this node
-		// callback returns. Queue the expected event on the LIFO stack so a re-entrant
-		// synchronous map-leave save inside user callbacks cannot consume it.
-		ExpectedActorsSavedEvents.Add({ CompletedSlot, CompletedUser, bCheckpointSave, false });
-		if (bCheckpointSave)
-		{
-			if (CompletedActor.IsValid())
-			{
-				CompletedActor->MarkActivationCommitted();
-			}
-			OnCheckpointCommitted.Broadcast(CompletedCheckpoint);
-		}
-		OnAutosaveCompleted.Broadcast(CompletedReason);
-	}
-	else
-	{
-		// Only a complete save stays current.
-		ExpectedActorsSavedEvents.Add({ CompletedSlot, CompletedUser, false, true });
-		ResetActiveSaveState(ReturnAndDiscardFailedSave(PreviousSlot, CompletedSlot));
 		if (CompletedActor.IsValid())
 		{
 			CompletedActor->MarkActivationFailed();
 		}
-		bPausedOperationFailureReported |= bRunningPausedOperation;
-		OnAutosaveFailed.Broadcast(CompletedReason);
+		RollbackFailedSave(PreviousSlot, CompletedSlot, CompletedUser, MoveTemp(TargetFilesBeforeSave));
+		LogMessage(TEXT("Autosave completed after the current EMS user or slot changed; metadata was not written."), true);
+		BroadcastSaveResult(CompletedReason, false);
+		return;
 	}
+
+	const bool bCommitted = HasWrittenSlotInfo(CompletedSlot, WriteStartSeconds)
+		&& (bCheckpointSave ? CommitCheckpoint(CompletedCheckpoint, CompletedSlot) : InvalidateCheckpointOwnedBy(CompletedSlot))
+		&& WriteSaveSlotMetadata(CompletedSlot, CompletedDisplayName, CompletedSaveType);
+
+	if (bCommitted)
+	{
+		TargetFilesBeforeSave.Reset();
+		ClearPendingRollbackFor(CompletedUser, CompletedSlot);
+		ClearCheckpointPlayerPlacement();
+		LastSuccessfulSaveSeconds = FPlatformTime::Seconds();
+		MarkSessionProgressCurrent();
+		MarkCurrentSlotLoaded();
+		if (bCheckpointSave && CompletedActor.IsValid())
+		{
+			CompletedActor->MarkActivationCommitted();
+		}
+		RefreshCheckpointActorsFromSaveData();
+	}
+	else
+	{
+		RollbackFailedSave(PreviousSlot, CompletedSlot, CompletedUser, MoveTemp(TargetFilesBeforeSave));
+		if (CompletedActor.IsValid())
+		{
+			CompletedActor->MarkActivationFailed();
+		}
+	}
+	BroadcastSaveResult(CompletedReason, bCommitted, CompletedCheckpoint);
 }
 
 void UEMSAutosaveSubsystem::HandleSaveFailed()
 {
-	const FName FailedReason = ActiveReason;
-	const FString FailedSlot = ActiveSaveSlot;
-	const FString FailedUser = ActiveSaveUser;
-	const FString PreviousSlot = ActivePreviousSlot;
-	const TWeakObjectPtr<AEMSCheckpoint> FailedActor = ActiveCheckpointActor;
-	ExpectedActorsSavedEvents.Add({ FailedSlot, FailedUser, false, true });
+	CompleteSaveFailure(/*bExpectActorsSavedBroadcast=*/true);
+}
 
-	// In-place availability was decided at activation. A failed SlotInfo write does
-	// not prove that the subsequent actor writes left the slot untouched.
-	const bool bClearJournal = FailedSlot.Equals(PreviousSlot, ESearchCase::IgnoreCase)
-		|| ReturnAndDiscardFailedSave(PreviousSlot, FailedSlot);
-	ResetActiveSaveState(bClearJournal);
+void UEMSAutosaveSubsystem::CompleteSaveFailure(const bool bExpectActorsSavedBroadcast)
+{
+	if (!Op.IsSaving())
+	{
+		return;
+	}
+
+	const FName FailedReason = Op.SaveReason;
+	const FString FailedSlot = Op.TargetSlot;
+	const FString FailedUser = Op.SaveUser;
+	const FString PreviousSlot = Op.PreviousSlot;
+	const TWeakObjectPtr<AEMSCheckpoint> FailedActor = Op.CheckpointActor;
+	TArray<FSaveFileSnapshot> TargetFilesBeforeSave = MoveTemp(Op.TargetFilesBeforeSave);
+
+	const bool bAwaitPauseRestore = bExpectActorsSavedBroadcast && Op.bSaveStartedPaused;
+	ClearActiveOperation(bAwaitPauseRestore ? EEMSOperationKind::FinishingPausedSave : EEMSOperationKind::Idle);
+	if (bExpectActorsSavedBroadcast)
+	{
+		++IgnoredAddonActorsSavedCount;
+	}
+
+	RollbackFailedSave(PreviousSlot, FailedSlot, FailedUser, MoveTemp(TargetFilesBeforeSave));
 	if (FailedActor.IsValid())
 	{
 		FailedActor->MarkActivationFailed();
 	}
-	bPausedOperationFailureReported |= bRunningPausedOperation;
-	OnAutosaveFailed.Broadcast(FailedReason);
+	BroadcastSaveResult(FailedReason, false);
+
+	if (!bExpectActorsSavedBroadcast)
+	{
+		// No EMS OnActorsSaved callback will follow a silently destroyed task; drain any queued save/checkpoint now.
+		TryStartPendingSave();
+	}
 }
 
-bool UEMSAutosaveSubsystem::CommitCheckpoint(
-	const FEMSCheckpointRecord& Record,
-	const FString& SaveSlot)
+void UEMSAutosaveSubsystem::BroadcastSaveResult(
+	const FName Reason, const bool bSucceeded, const FEMSCheckpointRecord& Checkpoint)
+{
+	const auto Notify = [Reason, bSucceeded, Checkpoint](UEMSAutosaveSubsystem& Autosave)
+	{
+		if (!bSucceeded)
+		{
+			Autosave.OnAutosaveFailed.Broadcast(Reason);
+			return;
+		}
+
+		Autosave.OnAutosaveCompleted.Broadcast(Reason);
+		if (Checkpoint.IsValid() && !Autosave.bIsShuttingDown)
+		{
+			Autosave.OnCheckpointCommitted.Broadcast(Checkpoint);
+		}
+	};
+
+	if (Op.Kind == EEMSOperationKind::FinishingPausedSave)
+	{
+		// EMS restores pause after its save callbacks return. Wait before allowing another
+		// operation to start, or the previous EMS task can pause it in mid-save.
+		const TWeakObjectPtr<UEMSAutosaveSubsystem> WeakThis(this);
+		FTSTicker::GetCoreTicker().AddTicker(TEXT("EMSAutosave.PausedSaveResult"), 0.0f, [WeakThis, Notify](float)
+		{
+			UEMSAutosaveSubsystem* Autosave = WeakThis.Get();
+			if (Autosave && Autosave->Op.Kind == EEMSOperationKind::FinishingPausedSave)
+			{
+				Autosave->ClearActiveOperation();
+				Notify(*Autosave);
+				Autosave->TryStartPendingSave();
+			}
+			return false;
+		});
+		return;
+	}
+
+	Notify(*this);
+}
+
+bool UEMSAutosaveSubsystem::CommitCheckpoint(const FEMSCheckpointRecord& Record, const FString& SaveSlot)
 {
 	if (!Record.IsValid() || SaveSlot.IsEmpty())
 	{
 		return false;
 	}
-	UEMSObject* EMS = UEMSObject::Get(this);
-	UEMSCheckpointSaveGame* Save = ResolveCheckpointSave(SaveSlot);
-	if (!Save
-		|| !EMS
-		|| !EMS->GetCurrentSaveGameName().Equals(SaveSlot, ESearchCase::IgnoreCase))
+	UEMSObject* EMS = GetEMSObject();
+	if (!EMS || !EMS->GetCurrentSaveGameName().Equals(SaveSlot, ESearchCase::IgnoreCase))
 	{
 		return false;
 	}
 
-	// The checkpoint slot now names itself. Later saves carry this record along.
-	const bool bPreviousHasCheckpoint = Save->bHasCheckpoint;
-	const FEMSCheckpointRecord PreviousRecord = Save->LatestCheckpoint;
-	const FGuid PreviousSaveGeneration = Save->SaveGeneration;
-	const FGuid PreviousCheckpointGeneration = Save->CheckpointGeneration;
-	Save->bHasCheckpoint = true;
-	Save->LatestCheckpoint = Record;
-	Save->SaveGeneration.Invalidate();
-	Save->CheckpointGeneration.Invalidate();
-	if (!SaveCustomWithoutSlotInfoStamp(*EMS, Save))
+	if (!WriteCheckpointSave(*EMS, SaveSlot, Record))
 	{
-		Save->bHasCheckpoint = bPreviousHasCheckpoint;
-		Save->LatestCheckpoint = PreviousRecord;
-		Save->SaveGeneration = PreviousSaveGeneration;
-		Save->CheckpointGeneration = PreviousCheckpointGeneration;
 		LogMessage(TEXT("The checkpoint's EMS save succeeded, but its checkpoint record could not be written."), true);
 		return false;
 	}
-
 	return true;
 }
 
-bool UEMSAutosaveSubsystem::UpgradeLegacyCheckpointRecord(const FString& Slot, const FString& HolderSlot, bool* bOutUpgraded)
+bool UEMSAutosaveSubsystem::InvalidateCheckpointOwnedBy(const FString& SlotName)
 {
-	if (bOutUpgraded)
-	{
-		*bOutUpgraded = false;
-	}
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
+	const FString ValidSlot = FSavePaths::ValidateSaveName(SlotName);
 	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
-	if (!EMS || !EMS->DoesCustomSaveExist(Slot, RecordFile))
-	{
-		return true;
-	}
-	UEMSCheckpointSaveGame* Save = ResolveCheckpointSave(Slot);
-	if (!EMSCheckpoint::IsLoadableLegacyRecord(Save))
+	if (!EMS || ValidSlot.IsEmpty() || !EMS->DoesCustomSaveExist(ValidSlot, RecordFile))
 	{
 		return true;
 	}
 
-	FEMSCheckpointRecord Upgraded;
-	EMSCheckpoint::ResolveRecord(Save, FSavePaths::ValidateSaveName(HolderSlot.IsEmpty() ? Slot : HolderSlot), Upgraded);
-	const FEMSCheckpointRecord Legacy = Save->LatestCheckpoint;
-	const FGuid LegacySaveGeneration = Save->SaveGeneration;
-	const FGuid LegacyCheckpointGeneration = Save->CheckpointGeneration;
-	Save->LatestCheckpoint = Upgraded;
-	Save->SaveGeneration.Invalidate();
-	Save->CheckpointGeneration.Invalidate();
-	if (!SaveCustomWithoutSlotInfoStamp(*EMS, Save))
+	FEMSCheckpointRecord Record;
+	if (!EMSCheckpoint::ResolveRecord(ReadCheckpointSave(*EMS, ValidSlot), Record)
+		|| !FSavePaths::ValidateSaveName(Record.SaveSlot).Equals(ValidSlot, ESearchCase::IgnoreCase))
 	{
-		Save->LatestCheckpoint = Legacy;
-		Save->SaveGeneration = LegacySaveGeneration;
-		Save->CheckpointGeneration = LegacyCheckpointGeneration;
-		LogMessage(FString::Printf(TEXT("The 1.1 checkpoint record in %s could not be upgraded."), *Slot), true);
+		return true;
+	}
+
+	BackupFileIfEnabled(EMS->CustomSaveFile(RecordFile, ValidSlot));
+	if (!DeleteCustomSaveFile(*EMS, ValidSlot, RecordFile))
+	{
+		LogMessage(FString::Printf(TEXT("Could not clear the old checkpoint record in %s."), *ValidSlot), true);
 		return false;
 	}
-	if (bOutUpgraded)
-	{
-		*bOutUpgraded = true;
-	}
+
 	return true;
 }
 
-FString UEMSAutosaveSubsystem::FindOwnedCheckpointPath(const UEMSObject& EMS, const FString& Slot)
+FString UEMSAutosaveSubsystem::FindOwnedCheckpointPath(UEMSObject& EMS, const FString& SaveSlot) const
 {
+	const FString ValidSlot = FSavePaths::ValidateSaveName(SaveSlot);
 	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
-	if (Slot.IsEmpty() || !EMS.DoesCustomSaveExist(Slot, RecordFile))
+	if (ValidSlot.IsEmpty() || !EMS.DoesCustomSaveExist(ValidSlot, RecordFile))
 	{
 		return FString();
 	}
 
 	FEMSCheckpointRecord Record;
-	if (!EMSCheckpoint::ResolveRecord(ResolveCheckpointSave(Slot), Slot, Record)
-		|| !FSavePaths::ValidateSaveName(Record.SaveSlot).Equals(Slot, ESearchCase::IgnoreCase))
+	if (!EMSCheckpoint::ResolveRecord(ReadCheckpointSave(EMS, ValidSlot), Record)
+		|| !FSavePaths::ValidateSaveName(Record.SaveSlot).Equals(ValidSlot, ESearchCase::IgnoreCase))
 	{
 		return FString();
 	}
-	return EMS.CustomSaveFile(RecordFile, Slot);
+	return EMS.CustomSaveFile(RecordFile, ValidSlot);
 }
 
-bool UEMSAutosaveSubsystem::BackUpCheckpointForReplacement(const FString& Slot, const FString& Path)
+FEMSCheckpointRecord UEMSAutosaveSubsystem::GetCheckpointForSlot(const FString& SaveSlot, bool* bOutUsedBackup)
 {
-	// Deleting the primary lets the next checkpoint save keep this backup.
-	if (UEMSPluginSettings::Get()->bAutoBackup && !BackUpSaveFileForReplacement(Path))
-	{
-		LogMessage(FString::Printf(TEXT("The checkpoint record in %s could not be backed up."), *Slot), true);
-		return false;
-	}
-	return true;
-}
-
-bool UEMSAutosaveSubsystem::InvalidateCheckpointStoredIn(const FString& Slot, const bool bRefreshActors,
-	const bool bMarkUnavailable, const bool bSkipBackup)
-{
-	UEMSObject* EMS = UEMSObject::Get(this);
-	const FString ValidSlot = FSavePaths::ValidateSaveName(Slot);
-	const FString Path = EMS ? FindOwnedCheckpointPath(*EMS, ValidSlot) : FString();
-	if (Path.IsEmpty())
-	{
-		return true;
-	}
-	if (!bSkipBackup && !BackUpCheckpointForReplacement(ValidSlot, Path))
-	{
-		return false;
-	}
-
-	if (bMarkUnavailable)
-	{
-		SetSlotUnavailable(ValidSlot, true);
-	}
-	if (!DeleteCustomSaveFile(*EMS, ValidSlot, GetDefault<UEMSCheckpointSaveGame>()->SaveGameName))
-	{
-		LogMessage(FString::Printf(TEXT("The checkpoint record in %s could not be cleared."), *ValidSlot), true);
-		return false;
-	}
-	if (bRefreshActors)
-	{
-		RefreshCheckpointActorsFromSaveData();
-	}
-	return true;
-}
-
-void UEMSAutosaveSubsystem::ClearCheckpointOverwrittenBy(const UEMSObject& EMS, const FExpectedActorsSavedEvent& Save)
-{
-	if (EMS.GetCurrentSaveUserName().Equals(Save.UserName, ESearchCase::IgnoreCase))
-	{
-		InvalidateCheckpointStoredIn(Save.SlotName, true);
-		return;
-	}
-
-	// Switching users cleared EMS's custom-save cache. Operate on the original checkpoint file.
-	if (!Save.CheckpointPath.IsEmpty())
-	{
-		const FFileContext CheckpointFile(0, Save.CheckpointPath);
-		if (FSaveFileIntegrity::DoesSaveExist(CheckpointFile)
-			&& BackUpCheckpointForReplacement(Save.SlotName, Save.CheckpointPath)
-			&& !FSaveFileIntegrity::DeleteSaveFile(CheckpointFile))
-		{
-			LogMessage(FString::Printf(TEXT("The checkpoint record in %s could not be cleared."), *Save.SlotName), true);
-		}
-	}
-}
-
-UEMSCheckpointSaveGame* UEMSAutosaveSubsystem::ResolveCheckpointSave(const FString& SaveSlot)
-{
-	UEMSObject* EMS = UEMSObject::Get(this);
-	if (!EMS)
-	{
-		return nullptr;
-	}
-	const FString ResolvedSlot = SaveSlot.IsEmpty() ? EMS->GetCurrentSaveGameName() : SaveSlot;
-	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
-	// Internal addon metadata must never enter EMS's cached custom saves (where Save All Custom Saves
-	// would write phantom slots, clobber backups, or fail on read-only backup slots).
-	EMS->ClearCachedCustomSave(ResolvedSlot, RecordFile);
-	return Cast<UEMSCheckpointSaveGame>(
-		EMS->GetCustomSave(UEMSCheckpointSaveGame::StaticClass(), ResolvedSlot, FString(), false));
-}
-
-FEMSCheckpointRecord UEMSAutosaveSubsystem::GetCheckpointForSlot(const FString& SaveSlot)
-{
-	const UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
 	const FString Slot = FSavePaths::ValidateSaveName(SaveSlot);
 	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
 	FEMSCheckpointRecord Record;
-	if (EMS && !Slot.IsEmpty() && !IsSlotUnavailable(Slot) && EMS->DoesCustomSaveExist(Slot, RecordFile))
+	if (EMS && !Slot.IsEmpty() && EMS->DoesCustomSaveExist(Slot, RecordFile))
 	{
-		EMSCheckpoint::ResolveRecord(ResolveCheckpointSave(Slot), Slot, Record);
+		EMSCheckpoint::ResolveRecord(ReadCheckpointSave(*EMS, Slot, bOutUsedBackup), Record);
 	}
 	return Record;
 }
@@ -1331,85 +952,73 @@ bool UEMSAutosaveSubsystem::HasCheckpoint()
 
 FEMSCheckpointRecord UEMSAutosaveSubsystem::GetCurrentCheckpoint()
 {
-	UEMSObject* EMS = UEMSObject::Get(this);
+	FlushPendingRollbacks();
+
+	UEMSObject* EMS = GetEMSObject();
 	if (!EMS)
 	{
 		return FEMSCheckpointRecord();
 	}
 
 	const FString CurrentSlot = EMS->GetCurrentSaveGameName();
-	const FEMSCheckpointRecord Current = GetCheckpointForSlot(CurrentSlot);
+	if (IsBackupSaveUserSelected(EMS) || IsReservedSlotName(CurrentSlot) || IsPendingRollbackSlot(EMS, CurrentSlot))
+	{
+		return FEMSCheckpointRecord();
+	}
+	bool bUsedBackup = false;
+	const FEMSCheckpointRecord Current = GetCheckpointForSlot(CurrentSlot, &bUsedBackup);
 	if (!Current.IsValid())
 	{
 		return FEMSCheckpointRecord();
 	}
 
-	// A loaded backup of a checkpoint slot holds that checkpoint's own record, which names the primary.
 	const FString RecordSlot = FSavePaths::ValidateSaveName(Current.SaveSlot);
-	if (RecordSlot.Equals(CurrentSlot, ESearchCase::IgnoreCase)
-		|| RecordSlot.Equals(GetPrimarySlotName(CurrentSlot), ESearchCase::IgnoreCase))
+	if (RecordSlot.IsEmpty() || IsReservedSlotName(RecordSlot) || IsPendingRollbackSlot(EMS, RecordSlot))
 	{
-		return EMS->DoesSaveSlotExist(CurrentSlot) ? Current : FEMSCheckpointRecord();
+		return FEMSCheckpointRecord();
+	}
+	if (RecordSlot.Equals(CurrentSlot, ESearchCase::IgnoreCase))
+	{
+		// A recovered record may name an older activation than the primary Player and Level files.
+		return !bUsedBackup && EMS->DoesSaveSlotExist(CurrentSlot) ? Current : FEMSCheckpointRecord();
 	}
 
-	// Only while the checkpoint slot still exists and holds this checkpoint. A later checkpoint
-	// sharing the slot, a deletion, or an overwrite that cleared it ends it for this progress.
 	if (!EMS->DoesSaveSlotExist(RecordSlot))
 	{
 		return FEMSCheckpointRecord();
 	}
-	const FEMSCheckpointRecord Stored = GetCheckpointForSlot(RecordSlot);
-	return Stored.IsValid() && Stored.HasSameActivation(Current) ? Current : FEMSCheckpointRecord();
+	const FEMSCheckpointRecord Stored = GetCheckpointForSlot(RecordSlot, &bUsedBackup);
+	return !bUsedBackup && Stored.IsValid() && Stored.HasSameActivation(Current) ? Current : FEMSCheckpointRecord();
 }
 
 void UEMSAutosaveSubsystem::PrepareCheckpointActorForLoad()
 {
-	if (!CheckpointBeingLoaded.IsValid() || !GetWorld())
+	if (!Op.CheckpointToLoad.IsValid() || !GetWorld())
 	{
 		return;
 	}
 
 	for (TActorIterator<AEMSCheckpoint> It(GetWorld()); It; ++It)
 	{
-		if (It->MatchesCheckpointRecord(CheckpointBeingLoaded))
+		if (It->MatchesCheckpointRecord(Op.CheckpointToLoad))
 		{
-			// This happens before the EMS async load task is even created. The
-			// restored pawn therefore cannot generate a checkpoint overlap while
-			// EMS is applying its saved state.
 			It->DisableTriggerForCheckpointLoad();
 			return;
 		}
 	}
 }
 
-void UEMSAutosaveSubsystem::RefreshCheckpointActorAfterLoad(const bool bLoadSucceeded)
+void UEMSAutosaveSubsystem::NotifyCheckpointActorsLoaded(const FEMSCheckpointRecord& LoadedCheckpoint)
 {
-	if (!CheckpointBeingLoaded.IsValid() || !GetWorld())
+	UWorld* World = GetWorld();
+	if (!LoadedCheckpoint.IsValid() || !World || World->bIsTearingDown)
 	{
 		return;
 	}
 
-	for (TActorIterator<AEMSCheckpoint> It(GetWorld()); It; ++It)
+	for (TActorIterator<AEMSCheckpoint> It(World); It; ++It)
 	{
-		if (!It->MatchesCheckpointRecord(CheckpointBeingLoaded))
-		{
-			continue;
-		}
-
-		if (bLoadSucceeded)
-		{
-			// Mark the restored checkpoint current before collision comes back.
-			It->MarkActivationCommitted();
-			It->RestoreTriggerCollision();
-		}
-		else
-		{
-			// A failed load does not make matching checkpoint metadata disappear.
-			// Keep collision disabled while that checkpoint is still the committed
-			// checkpoint for this slot; restore it only when no such data remains.
-			It->RefreshTriggerCollisionFromSaveData(this);
-		}
-		return;
+		It->HandleCheckpointLoaded(LoadedCheckpoint);
 	}
 }
 
@@ -1435,32 +1044,34 @@ void UEMSAutosaveSubsystem::RemoveAutosaveBlocker(FName Blocker)
 
 bool UEMSAutosaveSubsystem::LoadLastCheckpoint()
 {
+	FlushPendingRollbacks();
+
 	UWorld* World = GetWorld();
+	UEMSObject* EMS = GetEMSObject();
+	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
 	if (bIsShuttingDown
-		|| bSaveActive
-		|| IsSaveLoadInProgress()
-		|| IsCheckpointLoadInProgress()
-		|| PausedOperation != EEMSPausedOperation::None
+		|| !Op.IsIdle()
+		|| HasPendingRollbackForCurrentUser()
 		|| !World
+		|| !World->IsGameWorld()
+		|| World->bIsTearingDown
 		|| !EMSAddons::HasPersistenceAuthority(World->GetNetMode())
-		|| ActiveLoadTask)
+		|| !EMS
+		|| !Settings)
 	{
 		return false;
 	}
-	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	if (!Settings || !HasValidSaveDataFlags(Settings->SaveDataFlags))
+	if (!HasValidSaveDataFlags(Settings->SaveDataFlags))
 	{
 		LogMessage(TEXT("Load Last Checkpoint refused: no EMS save data groups are enabled."), true);
 		return false;
 	}
-	UEMSObject* EMS = GetEMSObject();
-	if (!EMS)
+	if (FAsyncSaveHelpers::IsAsyncTaskActive(ESaveGameMode::MODE_All, false))
 	{
+		LogMessage(TEXT("Load Last Checkpoint refused: another EMS save or load is already active."), true);
 		return false;
 	}
 
-	// A new explicit checkpoint load supersedes any late-stream placement left
-	// behind by an earlier completed load.
 	ClearCheckpointPlayerPlacement();
 
 	const FEMSCheckpointRecord Current = GetCurrentCheckpoint();
@@ -1469,22 +1080,19 @@ bool UEMSAutosaveSubsystem::LoadLastCheckpoint()
 		return false;
 	}
 
-	// The checkpoint slot must still hold this checkpoint. Another checkpoint
-	// sharing its Checkpoint Slot Name may have saved over it since.
-	// While a backup of the checkpoint slot is the current slot, that backup is reloaded.
-	FString CheckpointSlot = FSavePaths::ValidateSaveName(Current.SaveSlot);
-	if (const FString CurrentSlot = EMS->GetCurrentSaveGameName();
-		!CurrentSlot.Equals(CheckpointSlot, ESearchCase::IgnoreCase)
-		&& GetPrimarySlotName(CurrentSlot).Equals(CheckpointSlot, ESearchCase::IgnoreCase))
-	{
-		CheckpointSlot = CurrentSlot;
-	}
+	const FString CheckpointSlot = FSavePaths::ValidateSaveName(Current.SaveSlot);
+	bool bUsedBackup = false;
 	const FEMSCheckpointRecord Stored = EMS->DoesSaveSlotExist(CheckpointSlot)
-		? GetCheckpointForSlot(CheckpointSlot)
+		? GetCheckpointForSlot(CheckpointSlot, &bUsedBackup)
 		: FEMSCheckpointRecord();
-	if (!Stored.IsValid() || !Stored.HasSameActivation(Current))
+	if (bUsedBackup || !Stored.IsValid() || !Stored.HasSameActivation(Current))
 	{
 		LogMessage(FString::Printf(TEXT("Load Last Checkpoint refused: slot %s no longer holds this checkpoint."), *CheckpointSlot), true);
+		return false;
+	}
+
+	if (!CanOpenSlotArchives(*EMS, CheckpointSlot, Settings->SaveDataFlags))
+	{
 		return false;
 	}
 
@@ -1495,30 +1103,18 @@ bool UEMSAutosaveSubsystem::LoadLastCheckpoint()
 		return false;
 	}
 
-	// EMS does not start a load while the game is paused. On the current map nothing travels
-	// (which would end the pause), so refuse before the slot or session data change.
 	const bool bSameWorld = EMSCheckpoint::IsSameWorld(World, Stored.World);
-	if (FAsyncSaveHelpers::IsAsyncTaskActive(ESaveGameMode::MODE_All, false))
-	{
-		// A pause that stopped EMS streaming mid-task: a travelling load is accepted and starts once
-		// that work has finished. On the current map a paused load is refused below in any case.
-		return !bSameWorld && WaitForStreamingStuckByPause(EEMSPausedOperation::LoadLastCheckpoint, FString(), FText(), Stored);
-	}
 	if (bSameWorld && World->IsPaused())
 	{
-		LogMessage(TEXT("Load Last Checkpoint refused: EMS cannot load while the game is paused. Unpause the game first."), true);
+		LogMessage(TEXT("Load Last Checkpoint refused: EMS cannot load while the game is paused. Unpause first."), true);
 		return false;
 	}
 
-	// Loading wins over queued helper work. A pending request represents state
-	// from before the restore and must never run immediately after the checkpoint.
 	if (PendingRequest.IsPending())
 	{
 		CancelPendingRequest(TEXT("Pending autosave canceled because a checkpoint load started."), false);
 	}
 
-	// The normal EMS switch: the checkpoint slot is read from disk. Clearing user data
-	// drops this session's multi-level and streaming memory, which belongs to other progress.
 	const FString PreviousSlot = EMS->GetCurrentSaveGameName();
 	const FString User = EMS->GetCurrentSaveUserName();
 	if (!PreviousSlot.Equals(CheckpointSlot, ESearchCase::IgnoreCase))
@@ -1530,241 +1126,366 @@ bool UEMSAutosaveSubsystem::LoadLastCheckpoint()
 			return false;
 		}
 	}
-	EMS->ClearUserData();
-	SlotBeforeTravelLoad = PreviousSlot;
-	CheckpointLoadSlot = CheckpointSlot;
-	CheckpointLoadUser = User;
-	CheckpointBeingLoaded = Stored;
 	EMSAutosaveMapTravel::NormalizeReverseLevelRedirects();
+
+	Op.LoadSlot = CheckpointSlot;
+	Op.LoadUser = User;
+	Op.SlotBeforeLoad = PreviousSlot;
+	Op.CheckpointToLoad = Stored;
 
 	if (!bSameWorld)
 	{
-		bCheckpointLoadAfterTravel = true;
+		Op.Kind = EEMSOperationKind::TravelingToLoadCheckpoint;
 		UGameplayStatics::OpenLevel(this, FName(*TargetPackage), true);
 		return true;
 	}
 
-	BeginCheckpointLoad(bRunningPausedOperation);
-	return ActiveLoadTask != nullptr;
+	BeginCheckpointLoad(World, /*bBroadcastSyncFailure=*/false);
+	return Op.Kind == EEMSOperationKind::LoadingCheckpoint;
 }
 
-void UEMSAutosaveSubsystem::BeginCheckpointLoad(const bool bBroadcastSyncFailure)
+void UEMSAutosaveSubsystem::BeginCheckpointLoad(UWorld* LoadedWorld, const bool bBroadcastSyncFailure)
 {
-	const bool bArrivedByTravel = bCheckpointLoadAfterTravel;
-	const FString SlotBeforeLoad = SlotBeforeTravelLoad;
-	bCheckpointLoadAfterTravel = false;
-	SlotBeforeTravelLoad.Reset();
+	const bool bSameMapLoad = (Op.Kind != EEMSOperationKind::TravelingToLoadCheckpoint);
+	if (!bSameMapLoad)
+	{
+		// Travel already replaced the old world, so a load failure here must not restore its slot.
+		Op.SlotBeforeLoad.Reset();
+	}
 	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	UEMSObject* EMS = UEMSObject::Get(this);
-	UWorld* World = GetWorld();
+	UEMSObject* EMS = GetEMSObject();
 	if (!Settings
 		|| !HasValidSaveDataFlags(Settings->SaveDataFlags)
-		|| !CheckpointBeingLoaded.IsValid()
+		|| !Op.CheckpointToLoad.IsValid()
 		|| !EMS
-		|| !World
-		|| !EMSAddons::HasPersistenceAuthority(World->GetNetMode()))
+		|| !LoadedWorld
+		|| !EMSAddons::HasPersistenceAuthority(LoadedWorld->GetNetMode()))
 	{
-		FailCheckpointLoad(TEXT("The last checkpoint could not be loaded because its state is invalid."), bBroadcastSyncFailure);
+		FailActiveLoad(TEXT("The last checkpoint could not be loaded because its state is invalid."), bBroadcastSyncFailure, bSameMapLoad);
 		return;
 	}
-	if (!IsCurrentSaveContext(EMS, CheckpointLoadSlot, CheckpointLoadUser))
+	if (!IsCurrentSaveContext(EMS, Op.LoadSlot, Op.LoadUser))
 	{
-		FailCheckpointLoad(TEXT("Checkpoint loading was canceled because the current EMS user or slot changed."), bBroadcastSyncFailure);
+		FailActiveLoad(TEXT("Checkpoint loading was canceled because the current EMS user or slot changed."), bBroadcastSyncFailure, false);
+		return;
+	}
+	if (!EMSCheckpoint::IsSameWorld(LoadedWorld, Op.CheckpointToLoad.World))
+	{
+		FailActiveLoad(TEXT("Checkpoint travel completed in a world that does not match the checkpoint record."), bBroadcastSyncFailure, false);
 		return;
 	}
 
-	EMS->AssignLevelName(World);
+	EMS->AssignLevelName(LoadedWorld);
 	PrepareCheckpointActorForLoad();
 
-	// After cross-map travel, the destination map's BeginPlay may already have started an EMS
-	// load of this checkpoint slot. Adopt it instead of failing a duplicate AsyncLoadActors call.
-	if (bArrivedByTravel && IsGameLoadActive(FAsyncSaveHelpers::GetMode(Settings->SaveDataFlags)))
+	if (!StartLoadTask(LoadedWorld, EEMSOperationKind::LoadingCheckpoint))
 	{
-		if (!AdoptRunningLoad())
-		{
-			FailCheckpointLoad(
-				TEXT("An EMS load was already running after checkpoint travel, but it is not one load of the configured Save Data."),
-				bBroadcastSyncFailure);
-		}
-		return;
+		FailActiveLoad(
+			TEXT("The last checkpoint could not be loaded because EMS could not start a load operation."),
+			bBroadcastSyncFailure,
+			bSameMapLoad);
+	}
+}
+
+bool UEMSAutosaveSubsystem::StartLoadTask(UWorld* World, const EEMSOperationKind LoadingKind)
+{
+	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
+	if (!Settings || !World)
+	{
+		return false;
 	}
 
 	ActiveLoadTask = UEMSAsyncLoadGame::AsyncLoadActors(this, Settings->SaveDataFlags, true);
 	if (!ActiveLoadTask)
 	{
-		// On the current map the old progress is still running, so it stays current.
-		if (!bArrivedByTravel)
-		{
-			SlotBeforeTravelLoad = SlotBeforeLoad;
-			ReturnFromFailedTravel(CheckpointLoadSlot, CheckpointLoadUser);
-		}
-		FailCheckpointLoad(TEXT("The last checkpoint could not be loaded because EMS could not start a load operation."), bBroadcastSyncFailure);
-		return;
+		return false;
 	}
-	// The same holds when EMS reports the load as failed; see HandleLoadFailed.
-	SlotBeforeSameMapCheckpointLoad = bArrivedByTravel ? FString() : SlotBeforeLoad;
-	bTrackedLoadFinishing = false;
+
+	// Clear cached multi-level / user data only once we know the EMS load task is starting.
+	// ClearUserData()->ClearMultiSaveLevels() loads and empties the current slot's cached
+	// SlotInfo.Levels, so evict that entry immediately to keep on-disk level history intact.
+	if (UEMSObject* EMS = GetEMSObject())
+	{
+		EMS->ClearUserData();
+		EMS->ClearCachedSaveSlot(EMS->GetCurrentSaveGameName());
+	}
+
+	Op.Kind = LoadingKind;
+	Op.bTaskFinishing = false;
 	ActiveLoadTask->OnCompleted.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadCompleted);
 	ActiveLoadTask->OnFailed.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadFailed);
+	ActiveLoadTask->RegisterWithGameInstance(World);
 	ActiveLoadTask->Activate();
+	if (!Op.IsIdle())
+	{
+		StartTaskWatch(World);
+	}
+	return true;
+}
+
+void UEMSAutosaveSubsystem::StartTaskWatch(UWorld* World)
+{
+	if (!World)
+	{
+		return;
+	}
+	// Lightweight watchdog active only while an addon save or load task is running, catching
+	// EMS silently ForceDestroy()-ing a task without broadcasting (e.g. World Partition cell unload
+	// or multi-PIE cleanup).
+	World->GetTimerManager().SetTimer(
+		TaskWatchTimer,
+		this,
+		&UEMSAutosaveSubsystem::CheckActiveTask,
+		EMSAutosaveSubsystemPrivate::TaskWatchIntervalSeconds,
+		true);
+}
+
+void UEMSAutosaveSubsystem::CheckActiveTask()
+{
+	if (Op.IsLoading())
+	{
+		if (!IsValid(ActiveLoadTask))
+		{
+			HandleLoadFailed();
+			return;
+		}
+		if (ActiveLoadTask->IsActive())
+		{
+			Op.bTaskFinishing = false;
+			return;
+		}
+		// EMS clears bIsActive one tick before broadcasting OnCompleted/OnFailed.
+		// Require a later frame (GFrameCounter > TaskFinishingFrame) so long frame hitches never false-fail.
+		if (!Op.bTaskFinishing)
+		{
+			Op.bTaskFinishing = true;
+			Op.TaskFinishingFrame = GFrameCounter;
+			return;
+		}
+		if (GFrameCounter == Op.TaskFinishingFrame)
+		{
+			return;
+		}
+		LogMessage(TEXT("The EMS load task ended without reporting completion (for example, canceled by World Partition streaming)."), true);
+		HandleLoadFailed();
+		return;
+	}
+
+	if (Op.IsSaving())
+	{
+		if (!IsValid(ActiveSaveTask))
+		{
+			CompleteSaveFailure(/*bExpectActorsSavedBroadcast=*/false);
+			return;
+		}
+		if (ActiveSaveTask->IsActive())
+		{
+			Op.bTaskFinishing = false;
+			return;
+		}
+		if (!Op.bTaskFinishing)
+		{
+			Op.bTaskFinishing = true;
+			Op.TaskFinishingFrame = GFrameCounter;
+			return;
+		}
+		if (GFrameCounter == Op.TaskFinishingFrame)
+		{
+			return;
+		}
+		LogMessage(TEXT("The EMS save task ended without reporting completion."), true);
+		CompleteSaveFailure(/*bExpectActorsSavedBroadcast=*/false);
+	}
 }
 
 void UEMSAutosaveSubsystem::HandleLoadCompleted()
 {
-	ReleaseActiveLoadTask();
-	ReleaseAdoptedLoadTask();
-	bTrackedLoadFinishing = false;
-	SlotBeforeSameMapCheckpointLoad.Reset();
-	if (!SaveBeingLoaded.IsEmpty())
+	if (!Op.IsLoading())
 	{
-		CompleteSaveLoad();
 		return;
 	}
 
-	if (!IsCurrentSaveContext(UEMSObject::Get(this), CheckpointLoadSlot, CheckpointLoadUser))
+	const EEMSOperationKind WasKind = Op.Kind;
+	const FString LoadedSlot = Op.LoadSlot;
+	const FString LoadedUser = Op.LoadUser;
+	const FEMSCheckpointRecord LoadedCheckpoint = Op.CheckpointToLoad;
+
+	ClearActiveOperation();
+
+	UEMSObject* EMS = GetEMSObject();
+	if (!IsCurrentSaveContext(EMS, LoadedSlot, LoadedUser))
 	{
-		FailCheckpointLoad(TEXT("Checkpoint loading completed after the current EMS user or slot changed."));
+		ClearCheckpointPlayerPlacement();
+		RefreshCheckpointActorsFromSaveData();
+		LogMessage(TEXT("Loading completed after the current EMS user or slot changed."), true);
+		if (WasKind == EEMSOperationKind::LoadingSave && !LoadedSlot.IsEmpty())
+		{
+			OnSaveLoadFailed.Broadcast(LoadedSlot);
+		}
+		else if (WasKind == EEMSOperationKind::LoadingCheckpoint && LoadedCheckpoint.IsValid())
+		{
+			OnCheckpointLoadFailed.Broadcast(LoadedCheckpoint);
+		}
 		return;
 	}
 
-	// EMS has already restored the player state, including its saved transform.
-	// Completion then hands off to the matching checkpoint actor, which places the
-	// player at its trigger center on the delayed arm step and keeps the restored
-	// rotation. The checkpoint actor is the restore point, so moving it in the level
-	// also moves where a loaded checkpoint puts the player.
-	CompleteCheckpointLoad();
+	if (WasKind == EEMSOperationKind::LoadingSave)
+	{
+		MarkSessionProgressCurrent();
+		MarkCurrentSlotLoaded();
+		LogMessage(FString::Printf(TEXT("Loaded save %s."), *LoadedSlot));
+		RefreshCheckpointActorsFromSaveData();
+		OnSaveLoaded.Broadcast(LoadedSlot);
+		return;
+	}
+
+	CompleteCheckpointLoad(LoadedCheckpoint, LoadedSlot, LoadedUser);
 }
 
 void UEMSAutosaveSubsystem::HandleLoadFailed()
 {
-	ReleaseActiveLoadTask();
-	ReleaseAdoptedLoadTask();
-	bTrackedLoadFinishing = false;
-	if (!SaveBeingLoaded.IsEmpty())
+	if (!Op.IsLoading())
 	{
-		FailSaveLoad(TEXT("EMS failed to load the save."));
 		return;
 	}
-	// On the current map the old progress is still running, so its slot becomes current again.
-	// Otherwise later saves would carry the checkpoint slot's custom files into that progress.
-	if (!SlotBeforeSameMapCheckpointLoad.IsEmpty())
+
+	const bool bRestoreSlot = (Op.Kind == EEMSOperationKind::LoadingCheckpoint && !Op.SlotBeforeLoad.IsEmpty());
+	const FString Message = (Op.Kind == EEMSOperationKind::LoadingSave)
+		? TEXT("EMS failed to load the save.")
+		: TEXT("EMS failed to load the last checkpoint.");
+	FailActiveLoad(Message, /*bBroadcastFailure=*/true, bRestoreSlot);
+}
+
+void UEMSAutosaveSubsystem::CompleteCheckpointLoad(
+	const FEMSCheckpointRecord& LoadedCheckpoint,
+	const FString& LoadedSlot,
+	const FString& LoadedUser)
+{
+	// Seed one-shot placement handoff and update every loaded checkpoint actor before broadcasting
+	// so user OnCheckpointLoaded listeners (e.g. ResetCheckpoint) are never clobbered by actor callbacks.
+	CheckpointAwaitingPlayerPlacement = LoadedCheckpoint;
+	CheckpointPlacementSlot = LoadedSlot;
+	CheckpointPlacementUser = LoadedUser;
+	bHasCheckpointPlacementContext = !LoadedSlot.IsEmpty();
+	MarkSessionProgressCurrent();
+	MarkCurrentSlotLoaded();
+
+	NotifyCheckpointActorsLoaded(LoadedCheckpoint);
+	OnCheckpointLoaded.Broadcast(LoadedCheckpoint);
+}
+
+void UEMSAutosaveSubsystem::FailActiveLoad(const FString& Message, const bool bBroadcastFailure, const bool bRestoreSlotBeforeLoad)
+{
+	const bool bWasSaveLoad = Op.IsSaveLoad();
+	const bool bWasCheckpointLoad = Op.IsCheckpointLoad();
+	const FString FailedSlot = Op.LoadSlot;
+	const FString FailedUser = Op.LoadUser;
+	const FString SlotBeforeLoad = Op.SlotBeforeLoad;
+	const FEMSCheckpointRecord FailedCheckpoint = Op.CheckpointToLoad;
+
+	ClearActiveOperation();
+	ClearCheckpointPlayerPlacement();
+
+	if (bRestoreSlotBeforeLoad && !SlotBeforeLoad.IsEmpty())
 	{
-		SlotBeforeTravelLoad = SlotBeforeSameMapCheckpointLoad;
-		ReturnFromFailedTravel(CheckpointLoadSlot, CheckpointLoadUser);
+		UEMSObject* EMS = GetEMSObject();
+		if (IsCurrentSaveContext(EMS, FailedSlot, FailedUser))
+		{
+			EMS->SetCurrentSaveGameName(SlotBeforeLoad);
+			if (!EMS->GetCurrentSaveGameName().Equals(SlotBeforeLoad, ESearchCase::IgnoreCase)
+				&& EMS->IsAsyncTaskActive(false))
+			{
+				QueuePendingRollback(SlotBeforeLoad, FailedSlot, FailedUser, /*bDeleteFailedSlot=*/false);
+			}
+		}
 	}
-	FailCheckpointLoad(TEXT("EMS failed to load the last checkpoint."));
+
+	// Refresh after clearing operation state so checkpoints never still observe load-in-progress.
+	RefreshCheckpointActorsFromSaveData();
+	LogMessage(Message, true);
+
+	if (!bBroadcastFailure)
+	{
+		return;
+	}
+	if (bWasSaveLoad && !FailedSlot.IsEmpty())
+	{
+		OnSaveLoadFailed.Broadcast(FailedSlot);
+	}
+	else if (bWasCheckpointLoad && FailedCheckpoint.IsValid())
+	{
+		OnCheckpointLoadFailed.Broadcast(FailedCheckpoint);
+	}
+}
+
+void UEMSAutosaveSubsystem::ClearCheckpointPlayerPlacement()
+{
+	CheckpointAwaitingPlayerPlacement = FEMSCheckpointRecord();
+	CheckpointPlacementSlot.Reset();
+	CheckpointPlacementUser.Reset();
+	bHasCheckpointPlacementContext = false;
+}
+
+bool UEMSAutosaveSubsystem::ConsumeCheckpointPlayerPlacement(const AEMSCheckpoint* Checkpoint)
+{
+	if (!Checkpoint || !CheckpointAwaitingPlayerPlacement.IsValid())
+	{
+		return false;
+	}
+
+	if (bHasCheckpointPlacementContext)
+	{
+		const UEMSObject* EMS = GetEMSObject();
+		if (!IsCurrentSaveContext(EMS, CheckpointPlacementSlot, CheckpointPlacementUser))
+		{
+			ClearCheckpointPlayerPlacement();
+			return false;
+		}
+	}
+
+	if (!Checkpoint->MatchesCheckpointRecord(CheckpointAwaitingPlayerPlacement))
+	{
+		return false;
+	}
+
+	ClearCheckpointPlayerPlacement();
+	return true;
 }
 
 void UEMSAutosaveSubsystem::HandleEMSPlayerLoaded(const APlayerController* LoadedPlayer)
 {
 	if (LoadedPlayer)
 	{
+		if (Op.IsIdle())
+		{
+			ClearCheckpointPlayerPlacement();
+		}
+		FlushPendingRollbacks();
 		MarkSessionProgressCurrent();
 		MarkCurrentSlotLoaded();
-		CancelPendingRequestAfterEMSLoad();
-	}
-}
-
-void UEMSAutosaveSubsystem::MarkCurrentSlotLoaded()
-{
-	if (const UEMSObject* EMS = GetEMSObject())
-	{
-		SessionLoadedUser = EMS->GetCurrentSaveUserName();
-		SessionLoadedSlot = FSavePaths::ValidateSaveName(EMS->GetCurrentSaveGameName());
-	}
-}
-
-bool UEMSAutosaveSubsystem::HasLoadedCurrentSlot() const
-{
-	const UEMSObject* EMS = GetEMSObject();
-	if (!EMS || SessionLoadedSlot.IsEmpty())
-	{
-		return false;
-	}
-	return EMS->GetCurrentSaveUserName().Equals(SessionLoadedUser, ESearchCase::IgnoreCase)
-		&& FSavePaths::ValidateSaveName(EMS->GetCurrentSaveGameName()).Equals(SessionLoadedSlot, ESearchCase::IgnoreCase);
-}
-
-UEMSObject* UEMSAutosaveSubsystem::GetEMSObject() const
-{
-	if (UGameInstance* GameInstance = GetGameInstance())
-	{
-		if (UEMSObject* EMS = GameInstance->GetSubsystem<UEMSObject>())
+		if (PendingRequest.IsPending())
 		{
-			return EMS;
+			CancelPendingRequest(TEXT("Pending autosave canceled because EMS restored saved state."), false);
 		}
 	}
-	return UEMSObject::Get(const_cast<UEMSAutosaveSubsystem*>(this));
-}
-
-void UEMSAutosaveSubsystem::ReleaseActiveLoadTask()
-{
-	if (ActiveLoadTask)
-	{
-		ActiveLoadTask->OnCompleted.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleLoadCompleted);
-		ActiveLoadTask->OnFailed.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleLoadFailed);
-		ActiveLoadTask = nullptr;
-	}
-}
-
-void UEMSAutosaveSubsystem::ReleaseAdoptedLoadTask()
-{
-	if (UEMSAsyncLoadGame* Adopted = AdoptedLoadTask.Get())
-	{
-		Adopted->OnCompleted.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleLoadCompleted);
-		Adopted->OnFailed.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleLoadFailed);
-	}
-	AdoptedLoadTask.Reset();
-}
-
-void UEMSAutosaveSubsystem::MarkSessionProgressCurrent()
-{
-	if (const UEMSObject* EMS = UEMSObject::Get(this))
-	{
-		MarkSessionProgress(EMS->GetCurrentSaveGameName(), EMS->GetCurrentSaveUserName());
-	}
-}
-
-void UEMSAutosaveSubsystem::MarkSessionProgress(const FString& Slot, const FString& User)
-{
-	SessionProgressUser = User;
-	SessionProgressProfile = GetSlotProfile(Slot);
-	bReportedUnloadedProgressSkip = false;
-}
-
-bool UEMSAutosaveSubsystem::WouldOverwriteUnloadedProgress()
-{
-	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	const UEMSObject* EMS = UEMSObject::Get(this);
-	if (!Settings || !Settings->bAutomaticSavesRequireLoadedProgress || !EMS)
-	{
-		return false;
-	}
-	const FString Profile = GetSaveProfile();
-	if (Profile.IsEmpty()
-		|| (Profile.Equals(SessionProgressProfile, ESearchCase::IgnoreCase)
-			&& EMS->GetCurrentSaveUserName().Equals(SessionProgressUser, ESearchCase::IgnoreCase)))
-	{
-		return false;
-	}
-	// Saved progress exists that this session has neither loaded nor written. An automatic
-	// save now would store the freshly opened map as the newest save of that profile.
-	// An unavailable (incomplete/crashed) current slot is hidden from menus and refused by Load Save;
-	// if no other valid save exists in the profile, allow automatic saves to recover it.
-	const FString CurrentSlot = EMS->GetCurrentSaveGameName();
-	return (!IsSlotUnavailable(CurrentSlot) && EMS->DoesSaveSlotExist(CurrentSlot)) || !GetSaveSlots().IsEmpty();
 }
 
 void UEMSAutosaveSubsystem::HandleEMSLevelLoaded(const TArray<TSoftObjectPtr<AActor>>& LoadedActors)
 {
-	// Keep automatic saves blocked after World Partition's automatic startup Level load
-	// (even when the slot has no Player.sav), and whenever the slot still has unloaded Player data.
-	const UEMSObject* EMS = UEMSObject::Get(this);
+	const UEMSObject* EMS = GetEMSObject();
 	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	if (IsWaitingForWorldPartitionStartup(EMS) && !IsSaveLoadInProgress() && !IsCheckpointLoadInProgress())
+	if (EMSAutosaveSubsystemPrivate::IsWaitingForWorldPartitionStartup(EMS) && Op.IsIdle())
 	{
 		return;
 	}
+
+	if (Op.IsIdle() && bHasCheckpointPlacementContext
+		&& !IsCurrentSaveContext(EMS, CheckpointPlacementSlot, CheckpointPlacementUser))
+	{
+		ClearCheckpointPlayerPlacement();
+	}
+	FlushPendingRollbacks();
+
 	const bool bAwaitingPlayerLoad = EMS
 		&& (!Settings || EMSFLAG::IsPlayer(Settings->SaveDataFlags))
 		&& FSaveFileIntegrity::DoesSaveExist(FFileContext(0, EMS->PlayerSaveFile()));
@@ -1772,62 +1493,34 @@ void UEMSAutosaveSubsystem::HandleEMSLevelLoaded(const TArray<TSoftObjectPtr<AAc
 	{
 		MarkSessionProgressCurrent();
 		MarkCurrentSlotLoaded();
-		if (!IsSaveLoadInProgress() && !IsCheckpointLoadInProgress())
+		if (Op.IsIdle())
 		{
 			RefreshCheckpointActorsFromSaveData();
 		}
 	}
-	CancelPendingRequestAfterEMSLoad();
+	if (PendingRequest.IsPending())
+	{
+		CancelPendingRequest(TEXT("Pending autosave canceled because EMS restored saved state."), false);
+	}
 }
 
-void UEMSAutosaveSubsystem::CheckTrackedLoadTask(const UWorld* World)
-{
-	const bool bTrackingLoad = (!bSaveLoadAfterTravel && !SaveBeingLoaded.IsEmpty())
-		|| (!bCheckpointLoadAfterTravel && CheckpointBeingLoaded.IsValid());
-	if (!bTrackingLoad)
-	{
-		bTrackedLoadFinishing = false;
-		return;
-	}
-
-	UEMSAsyncLoadGame* TrackedTask = ActiveLoadTask ? ActiveLoadTask.Get() : AdoptedLoadTask.Get();
-	if (!TrackedTask)
-	{
-		// An adopted load was destroyed and collected without delivering a result.
-		bTrackedLoadFinishing = false;
-		HandleLoadFailed();
-		return;
-	}
-	if (TrackedTask->IsActive())
-	{
-		bTrackedLoadFinishing = false;
-		return;
-	}
-	if (!World->GetTimerManager().HasBeenTickedThisFrame())
-	{
-		return;
-	}
-	// EMS clears bIsActive one timer tick before broadcasting OnCompleted/OnFailed.
-	// Surviving past that next timer tick means the task was ForceDestroy()-ed silently
-	// (for example, EMS::WorldPartitionSaveLevel aborting an initial WP load on cell unload).
-	if (bTrackedLoadFinishing)
-	{
-		bTrackedLoadFinishing = false;
-		LogMessage(TEXT("The EMS load task ended without reporting completion (for example, canceled by World Partition streaming)."), true);
-		HandleLoadFailed();
-		return;
-	}
-	bTrackedLoadFinishing = true;
-}
-
-void UEMSAutosaveSubsystem::ObserveDirectEMSSaves(UWorld* World, ELevelTick, float)
+void UEMSAutosaveSubsystem::ObserveDirectEMSSaves(UWorld* World, ELevelTick TickType, float DeltaSeconds)
 {
 	if (bIsShuttingDown || !World || World != GetWorld() || !EMSAddons::HasPersistenceAuthority(World->GetNetMode()))
 	{
 		return;
 	}
 
-	CheckTrackedLoadTask(World);
+	FlushPendingRollbacks();
+
+	if (bHasCheckpointPlacementContext)
+	{
+		if (const UEMSObject* EMS = GetEMSObject();
+			!IsCurrentSaveContext(EMS, CheckpointPlacementSlot, CheckpointPlacementUser))
+		{
+			ClearCheckpointPlayerPlacement();
+		}
+	}
 
 	const bool bTimersTicked = World->GetTimerManager().HasBeenTickedThisFrame();
 	ObservedDirectSaves.RemoveAllSwap([bTimersTicked](FObservedDirectSave& Save)
@@ -1858,52 +1551,65 @@ void UEMSAutosaveSubsystem::ObserveDirectEMSSaves(UWorld* World, ELevelTick, flo
 			NewTasks.Add(Task);
 		}
 	});
-	UEMSObject* EMS = NewTasks.IsEmpty() ? nullptr : UEMSObject::Get(this);
-	if (!EMS)
+	if (NewTasks.IsEmpty())
 	{
 		return;
 	}
 
-	// EMS locks selection while a task is active. It releases that lock before
-	// the node's Completed callback, and the global result only carries the mode.
-	const FString Slot = FSavePaths::ValidateSaveName(EMS->GetCurrentSaveGameName());
-	if (FSavePaths::IsBackupSavePath(Slot) || IsBackupSaveUserSelected(EMS))
+	UEMSObject* EMS = GetEMSObject();
+	if (!EMS || IsBackupSaveUserSelected(EMS))
 	{
 		return;
 	}
+
+	// EMS locks slot/user selection while a save task is active, releasing the lock before OnCompleted.
+	// Capture the real save destination and owned checkpoint path now so slot/user switches inside
+	// OnCompleted cannot redirect checkpoint invalidation onto the newly selected slot or user.
+	const FString Slot = FSavePaths::ValidateSaveName(EMS->GetCurrentSaveGameName());
+	if (Slot.IsEmpty() || IsReservedSlotName(Slot))
+	{
+		return;
+	}
+
 	const FString User = EMS->GetCurrentSaveUserName();
 	const FString CheckpointPath = FindOwnedCheckpointPath(*EMS, Slot);
 	for (UEMSAsyncSaveGame* Task : NewTasks)
 	{
 		FObservedDirectSave& Save = ObservedDirectSaves.AddDefaulted_GetRef();
 		Save.Task = Task;
-		Save.Result.SlotName = Slot;
-		Save.Result.UserName = User;
-		Save.Result.CheckpointPath = CheckpointPath;
+		Save.Mode = Task->Mode;
+		Save.SlotName = Slot;
+		Save.UserName = User;
+		Save.CheckpointPath = CheckpointPath;
 	}
 }
 
-UEMSAutosaveSubsystem::FExpectedActorsSavedEvent UEMSAutosaveSubsystem::TakeCompletedDirectSave(ESaveGameMode Mode)
+bool UEMSAutosaveSubsystem::TakeCompletedDirectSave(const ESaveGameMode Mode, FObservedDirectSave& OutSave)
 {
 	const int32 Index = ObservedDirectSaves.IndexOfByPredicate([Mode](const FObservedDirectSave& Save)
 	{
 		const UEMSAsyncSaveGame* Task = Save.Task.Get();
-		return Task && !Task->IsActive() && Task->Mode == Mode;
+		return Task && !Task->IsActive() && Save.Mode == Mode;
 	});
 	if (Index == INDEX_NONE)
 	{
-		return {};
+		return false;
 	}
 
-	FExpectedActorsSavedEvent Result = MoveTemp(ObservedDirectSaves[Index].Result);
+	OutSave = MoveTemp(ObservedDirectSaves[Index]);
 	ObservedDirectSaves.RemoveAtSwap(Index);
-	return Result;
+	return true;
 }
 
-void UEMSAutosaveSubsystem::HandleEMSActorsSaved(ESaveGameMode Mode, bool bSuccess)
+void UEMSAutosaveSubsystem::HandleEMSActorsSaved(const ESaveGameMode Mode, const bool bSuccess)
 {
-	const bool bAddonSave = !ExpectedActorsSavedEvents.IsEmpty();
-	const FExpectedActorsSavedEvent Saved = bAddonSave ? ExpectedActorsSavedEvents.Pop() : TakeCompletedDirectSave(Mode);
+	if (IgnoredAddonActorsSavedCount > 0)
+	{
+		--IgnoredAddonActorsSavedCount;
+		FlushPendingRollbacks();
+		TryStartPendingSave();
+		return;
+	}
 
 	UWorld* World = GetWorld();
 	if (!World || !EMSAddons::HasPersistenceAuthority(World->GetNetMode()))
@@ -1911,103 +1617,146 @@ void UEMSAutosaveSubsystem::HandleEMSActorsSaved(ESaveGameMode Mode, bool bSucce
 		return;
 	}
 
-	UEMSObject* EMS = UEMSObject::Get(this);
-	if (!EMS || !bSuccess || Saved.bFailedAddonSave || Saved.SlotName.IsEmpty())
+	FObservedDirectSave Saved;
+	const bool bHasObservedSave = TakeCompletedDirectSave(Mode, Saved);
+	UEMSObject* EMS = GetEMSObject();
+	if (bSuccess && bHasObservedSave && EMS && !Saved.SlotName.IsEmpty())
 	{
-		TryStartPendingSave();
-		return;
-	}
-
-	if (!bAddonSave)
-	{
-		ClearJournalCompletedBy(Saved, Mode);
+		ClearPendingRollbackFor(Saved.UserName, Saved.SlotName);
 		LastSuccessfulSaveSeconds = FPlatformTime::Seconds();
 		MarkSessionProgress(Saved.SlotName, Saved.UserName);
-	}
+		MarkSlotLoaded(Saved.SlotName, Saved.UserName);
 
-	if (!Saved.bIgnoreCheckpointClear)
-	{
-		// A later save supersedes a player placement still waiting for the checkpoint to stream in.
 		if (CheckpointAwaitingPlayerPlacement.IsValid()
-			&& IsCurrentSaveContext(EMS, Saved.SlotName, Saved.UserName))
+			&& (!bHasCheckpointPlacementContext
+				|| (CheckpointPlacementSlot.Equals(Saved.SlotName, ESearchCase::IgnoreCase)
+					&& CheckpointPlacementUser.Equals(Saved.UserName, ESearchCase::IgnoreCase))
+				|| !IsCurrentSaveContext(EMS, CheckpointPlacementSlot, CheckpointPlacementUser)))
 		{
 			ClearCheckpointPlayerPlacement();
 		}
-		ClearCheckpointOverwrittenBy(*EMS, Saved);
+
+		if (!Saved.CheckpointPath.IsEmpty())
+		{
+			// Invalidate ONLY the checkpoint path owned by the saved (User, Slot), even if OnCompleted
+			// switched EMS to a different slot or user before OnActorsSaved fired.
+			BackupFileIfEnabled(Saved.CheckpointPath);
+			FSaveFileIntegrity::DeleteSaveFile(FFileContext(0, Saved.CheckpointPath));
+			if (EMS->GetCurrentSaveUserName().Equals(Saved.UserName, ESearchCase::IgnoreCase))
+			{
+				const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
+				EMS->ClearCachedCustomSave(Saved.SlotName, RecordFile);
+			}
+		}
+
+		if (Op.IsIdle())
+		{
+			RefreshCheckpointActorsFromSaveData();
+		}
 	}
+
+	FlushPendingRollbacks();
 	TryStartPendingSave();
 }
 
-void UEMSAutosaveSubsystem::ClearCheckpointPlayerPlacement()
+void UEMSAutosaveSubsystem::MarkSlotLoaded(const FString& SlotName, const FString& UserName)
 {
-	CheckpointAwaitingPlayerPlacement = FEMSCheckpointRecord();
-	CheckpointLoadSlot.Reset();
-	CheckpointLoadUser.Reset();
+	SessionLoadedUser = UserName;
+	SessionLoadedSlot = FSavePaths::ValidateSaveName(SlotName);
 }
 
-bool UEMSAutosaveSubsystem::ConsumeCheckpointPlayerPlacement(const AEMSCheckpoint* Checkpoint)
+void UEMSAutosaveSubsystem::MarkCurrentSlotLoaded()
 {
-	if (!Checkpoint || !CheckpointAwaitingPlayerPlacement.IsValid())
+	if (const UEMSObject* EMS = GetEMSObject())
+	{
+		MarkSlotLoaded(EMS->GetCurrentSaveGameName(), EMS->GetCurrentSaveUserName());
+	}
+}
+
+bool UEMSAutosaveSubsystem::HasLoadedCurrentSlot() const
+{
+	const UEMSObject* EMS = GetEMSObject();
+	if (!EMS || SessionLoadedSlot.IsEmpty())
 	{
 		return false;
 	}
-
-	// The handoff belongs to the original EMS user and slot until it is consumed.
-	if (const UEMSObject* EMS = UEMSObject::Get(this);
-		EMS && !IsCurrentSaveContext(EMS, CheckpointLoadSlot, CheckpointLoadUser))
-	{
-		ClearCheckpointPlayerPlacement();
-		return false;
-	}
-
-	if (!Checkpoint->MatchesCheckpointRecord(CheckpointAwaitingPlayerPlacement))
-	{
-		return false;
-	}
-
-	// One shot. The same checkpoint streaming out and back in later must not
-	// teleport the player a second time.
-	ClearCheckpointPlayerPlacement();
-	return true;
+	return EMS->GetCurrentSaveUserName().Equals(SessionLoadedUser, ESearchCase::IgnoreCase)
+		&& FSavePaths::ValidateSaveName(EMS->GetCurrentSaveGameName()).Equals(SessionLoadedSlot, ESearchCase::IgnoreCase);
 }
 
-void UEMSAutosaveSubsystem::CompleteCheckpointLoad()
+void UEMSAutosaveSubsystem::MarkSessionProgress(const FString& SlotName, const FString& UserName)
 {
-	const FEMSCheckpointRecord LoadedCheckpoint = CheckpointBeingLoaded;
-
-	// Recorded before the broadcast. A checkpoint that is already loaded claims
-	// this during RefreshCheckpointActorAfterLoad or its On Checkpoint Loaded
-	// handler; one that streams in later claims it from Begin Play.
-	CheckpointAwaitingPlayerPlacement = LoadedCheckpoint;
-	MarkSessionProgressCurrent();
-	MarkCurrentSlotLoaded();
-
-	RefreshCheckpointActorAfterLoad(true);
-	CheckpointBeingLoaded = FEMSCheckpointRecord();
-	// Keep CheckpointLoadSlot until the matching checkpoint consumes the
-	// one-shot placement. It also binds a late-stream handoff to its save slot.
-	bCheckpointLoadAfterTravel = false;
-	OnCheckpointLoaded.Broadcast(LoadedCheckpoint);
+	SessionProgressUser = UserName;
+	SessionProgressProfile = GetSlotProfile(SlotName);
+	bReportedUnloadedProgressSkip = false;
 }
 
-void UEMSAutosaveSubsystem::FailCheckpointLoad(const FString& Message, const bool bBroadcastFailure)
+void UEMSAutosaveSubsystem::MarkSessionProgressCurrent()
 {
-	const FEMSCheckpointRecord FailedCheckpoint = CheckpointBeingLoaded;
-	RefreshCheckpointActorAfterLoad(false);
-	ReleaseActiveLoadTask();
-	ReleaseAdoptedLoadTask();
-	bTrackedLoadFinishing = false;
-	CheckpointBeingLoaded = FEMSCheckpointRecord();
-	ClearCheckpointPlayerPlacement();
-	bCheckpointLoadAfterTravel = false;
-	SlotBeforeTravelLoad.Reset();
-	SlotBeforeSameMapCheckpointLoad.Reset();
-	LogMessage(Message, true);
-	if (bBroadcastFailure && FailedCheckpoint.IsValid())
+	if (const UEMSObject* EMS = GetEMSObject())
 	{
-		bPausedOperationFailureReported |= bRunningPausedOperation;
-		OnCheckpointLoadFailed.Broadcast(FailedCheckpoint);
+		MarkSessionProgress(EMS->GetCurrentSaveGameName(), EMS->GetCurrentSaveUserName());
 	}
+}
+
+bool UEMSAutosaveSubsystem::WouldOverwriteUnloadedProgress()
+{
+	FlushPendingRollbacks();
+
+	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
+	const UEMSObject* EMS = GetEMSObject();
+	if (!Settings || !Settings->bAutomaticSavesRequireLoadedProgress || !EMS)
+	{
+		return false;
+	}
+	const FString Profile = GetSaveProfile();
+	if (Profile.IsEmpty()
+		|| (Profile.Equals(SessionProgressProfile, ESearchCase::IgnoreCase)
+			&& EMS->GetCurrentSaveUserName().Equals(SessionProgressUser, ESearchCase::IgnoreCase)))
+	{
+		return false;
+	}
+	const FString CurrentSlot = EMS->GetCurrentSaveGameName();
+	return (!IsPendingRollbackSlot(EMS, CurrentSlot) && EMS->DoesSaveSlotExist(CurrentSlot))
+		|| !GetSaveSlots().IsEmpty();
+}
+
+UEMSObject* UEMSAutosaveSubsystem::GetEMSObject() const
+{
+	if (UGameInstance* GameInstance = GetGameInstance())
+	{
+		if (UEMSObject* EMS = GameInstance->GetSubsystem<UEMSObject>())
+		{
+			return EMS;
+		}
+	}
+	return UEMSObject::Get(const_cast<UEMSAutosaveSubsystem*>(this));
+}
+
+bool UEMSAutosaveSubsystem::IsGameLoadActive(const ESaveGameMode Mode)
+{
+	for (TObjectIterator<UEMSAsyncLoadGame> It; It; ++It)
+	{
+		if (!IsValid(*It) || !It->IsActive())
+		{
+			continue;
+		}
+		if (Mode == ESaveGameMode::MODE_All || It->Mode == ESaveGameMode::MODE_All || It->Mode == Mode)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void UEMSAutosaveSubsystem::HandlePreWorldInit(UWorld* World, const UWorld::InitializationValues IVS)
+{
+	if (bIsShuttingDown || !World || !World->IsGameWorld() || World->GetGameInstance() != GetGameInstance())
+	{
+		return;
+	}
+
+	FlushPendingRollbacks();
 }
 
 void UEMSAutosaveSubsystem::HandlePostLoadMap(UWorld* LoadedWorld)
@@ -2016,35 +1765,24 @@ void UEMSAutosaveSubsystem::HandlePostLoadMap(UWorld* LoadedWorld)
 	{
 		return;
 	}
+
+	FlushPendingRollbacks();
 	ConfigureWorldTimers(LoadedWorld);
-	if (bSaveLoadAfterTravel)
+
+	if (Op.Kind == EEMSOperationKind::TravelingToLoadSave)
 	{
 		BeginSaveLoad(LoadedWorld);
 		return;
 	}
-	if (bCheckpointLoadAfterTravel)
+	if (Op.Kind == EEMSOperationKind::TravelingToLoadCheckpoint)
 	{
-		if (!IsCurrentSaveContext(UEMSObject::Get(this), CheckpointLoadSlot, CheckpointLoadUser))
-		{
-			FailCheckpointLoad(TEXT("Checkpoint travel completed after the current EMS user or slot changed."));
-		}
-		else if (EMSCheckpoint::IsSameWorld(LoadedWorld, CheckpointBeingLoaded.World))
-		{
-			BeginCheckpointLoad();
-		}
-		else
-		{
-			FailCheckpointLoad(TEXT("Checkpoint travel completed in a world that does not match the checkpoint record."));
-		}
+		BeginCheckpointLoad(LoadedWorld, /*bBroadcastSyncFailure=*/true);
 		return;
 	}
 	TryStartPendingSave();
 }
 
-void UEMSAutosaveSubsystem::HandleWorldCleanup(
-	UWorld* World,
-	bool bSessionEnded,
-	bool bCleanupResources)
+void UEMSAutosaveSubsystem::HandleWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources)
 {
 	if (!World || !World->IsGameWorld() || World->GetGameInstance() != GetGameInstance())
 	{
@@ -2052,72 +1790,132 @@ void UEMSAutosaveSubsystem::HandleWorldCleanup(
 	}
 
 	World->GetTimerManager().ClearAllTimersForObject(this);
-	ObservedDirectSaves.Reset();
-	CancelPausedOperation(TEXT("The save or load requested while paused was canceled because its world was cleaned up."));
 	AutosaveBlockers.Empty();
-	SlotBeforeSameMapCheckpointLoad.Reset();
+	ObservedDirectSaves.Reset();
+	IgnoredAddonActorsSavedCount = 0;
 
-	// A completed load may still be waiting for its checkpoint cell to appear.
-	// Leaving this world ends that placement request. During checkpoint travel
-	// the handoff does not exist yet, so CheckpointLoadSlot is preserved below.
 	if (CheckpointAwaitingPlayerPlacement.IsValid())
 	{
 		ClearCheckpointPlayerPlacement();
 	}
 
-	if (bSaveActive || ActiveSaveTask)
+	if (Op.IsSaving())
 	{
-		const FName InterruptedReason = ActiveReason;
-		const FString InterruptedSlot = ActiveSaveSlot;
-		const FString PreviousSlot = ActivePreviousSlot;
-		const TWeakObjectPtr<AEMSCheckpoint> InterruptedActor = ActiveCheckpointActor;
-		if (ActiveSaveTask)
-		{
-			ActiveSaveTask->OnCompleted.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleSaveCompleted);
-			ActiveSaveTask->OnFailed.RemoveDynamic(this, &UEMSAutosaveSubsystem::HandleSaveFailed);
-		}
-		// The interrupted slot may hold a partial save. Continue from the last complete one.
-		// If EMS still runs the task and refuses, the journal stays for the next start.
-		// The slot is kept, never deleted: EMS reports a save's result one tick after it
-		// has written everything, on this world's timer, so a save that finished in the
-		// frame this world was torn down never reports at all and may well be complete.
-		ResetActiveSaveState(ReturnToPreviousSlot(PreviousSlot, InterruptedSlot, EEMSSlotSwitch::LeaveWorld));
+		const FName InterruptedReason = Op.SaveReason;
+		const FString InterruptedSlot = Op.TargetSlot;
+		const FString PreviousSlot = Op.PreviousSlot;
+		const FString SaveUser = Op.SaveUser;
+		const TWeakObjectPtr<AEMSCheckpoint> InterruptedActor = Op.CheckpointActor;
+		TArray<FSaveFileSnapshot> TargetFilesBeforeSave = MoveTemp(Op.TargetFilesBeforeSave);
+
+		StopActiveTasks();
+		ClearActiveOperation();
+		RollbackFailedSave(PreviousSlot, InterruptedSlot, SaveUser, MoveTemp(TargetFilesBeforeSave));
 		if (InterruptedActor.IsValid())
 		{
 			InterruptedActor->MarkActivationFailed();
 		}
 		if (!InterruptedReason.IsNone())
 		{
-			bPausedOperationFailureReported |= bRunningPausedOperation;
 			OnAutosaveFailed.Broadcast(InterruptedReason);
 		}
-		LogMessage(TEXT("Autosave state was cleared because its world was cleaned up before the EMS task completed."), true);
+		LogMessage(TEXT("Autosave was interrupted because its world was cleaned up before the EMS task completed."), true);
 	}
+	else if (Op.IsLoading())
+	{
+		const bool bRestoreSlot = (Op.Kind == EEMSOperationKind::LoadingCheckpoint && !Op.SlotBeforeLoad.IsEmpty());
+		StopActiveTasks();
+		const FString Message = (Op.Kind == EEMSOperationKind::LoadingSave)
+			? TEXT("Save loading was interrupted by world cleanup.")
+			: TEXT("Checkpoint loading was interrupted by world cleanup.");
+		FailActiveLoad(Message, /*bBroadcastFailure=*/true, bRestoreSlot);
+	}
+	// TravelingToLoadSave / TravelingToLoadCheckpoint intentionally stays active across old-world cleanup.
 
 	if (PendingRequest.IsPending())
 	{
 		CancelPendingRequest(TEXT("Pending autosave canceled because its world was cleaned up."), true);
 	}
+}
 
-	ReleaseActiveLoadTask();
-	ReleaseAdoptedLoadTask();
-	bTrackedLoadFinishing = false;
-	if (!bCheckpointLoadAfterTravel && CheckpointBeingLoaded.IsValid())
+void UEMSAutosaveSubsystem::HandlePostWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources)
+{
+	if (!World || !World->IsGameWorld() || World->GetGameInstance() != GetGameInstance())
 	{
-		const FEMSCheckpointRecord InterruptedCheckpoint = CheckpointBeingLoaded;
-		CheckpointBeingLoaded = FEMSCheckpointRecord();
-		ClearCheckpointPlayerPlacement();
-		bPausedOperationFailureReported |= bRunningPausedOperation;
-		OnCheckpointLoadFailed.Broadcast(InterruptedCheckpoint);
-		LogMessage(TEXT("Checkpoint loading was interrupted by world cleanup."), true);
+		return;
 	}
 
-	// Leaving the world on the way to the save's map is expected. Losing the
-	// world while its load is running is not.
-	if (!bSaveLoadAfterTravel && !SaveBeingLoaded.IsEmpty())
+	// UEMSObject::OnWorldCleanup runs after HandleWorldCleanup (LIFO broadcast) and destroys all
+	// remaining EMS tasks. Flush any rollback that another EMS task blocked during HandleWorldCleanup.
+	FlushPendingRollbacks(/*bIgnoreRetryBackoff=*/true);
+}
+
+void UEMSAutosaveSubsystem::HandleTravelFailure(UWorld* World, ETravelFailure::Type FailureType, const FString& ErrorString)
+{
+	if (bIsShuttingDown || (World && World->GetGameInstance() != GetGameInstance()))
 	{
-		FailSaveLoad(TEXT("Save loading was interrupted by world cleanup."));
+		return;
 	}
+
+	if (Op.Kind == EEMSOperationKind::TravelingToLoadSave)
+	{
+		FailActiveLoad(
+			FString::Printf(TEXT("Load Save could not open %s (%s): %s"),
+				*Op.LoadLevel.ToString(), ETravelFailure::ToString(FailureType), *ErrorString),
+			/*bBroadcastFailure=*/true,
+			/*bRestoreSlotBeforeLoad=*/true);
+	}
+	else if (Op.Kind == EEMSOperationKind::TravelingToLoadCheckpoint)
+	{
+		FailActiveLoad(
+			FString::Printf(TEXT("Load Last Checkpoint could not open %s (%s): %s"),
+				*Op.CheckpointToLoad.World.ToString(), ETravelFailure::ToString(FailureType), *ErrorString),
+			/*bBroadcastFailure=*/true,
+			/*bRestoreSlotBeforeLoad=*/true);
+	}
+}
+
+float UEMSAutosaveSubsystem::ResolvePeriodicAutosaveInterval() const
+{
+	if (PeriodicIntervalOverride >= 0.0f)
+	{
+		return PeriodicIntervalOverride;
+	}
+	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
+	return Settings ? FMath::Max(0.0f, Settings->PeriodicAutosaveInterval) : 0.0f;
+}
+
+void UEMSAutosaveSubsystem::SetPeriodicAutosaveInterval(const float IntervalSeconds)
+{
+	if (bIsShuttingDown)
+	{
+		return;
+	}
+
+	PeriodicIntervalOverride = FMath::Max(0.0f, IntervalSeconds);
+
+	UWorld* World = GetWorld();
+	if (!World || !World->IsGameWorld() || World->bIsTearingDown || !EMSAddons::HasPersistenceAuthority(World->GetNetMode()))
+	{
+		return;
+	}
+
+	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
+	World->GetTimerManager().ClearTimer(PeriodicTimer);
+	if (Settings && Settings->bEnableAutosave && PeriodicIntervalOverride > 0.0f && !Settings->IsMapExcluded(World))
+	{
+		World->GetTimerManager().SetTimer(
+			PeriodicTimer,
+			this,
+			&UEMSAutosaveSubsystem::HandlePeriodicAutosave,
+			PeriodicIntervalOverride,
+			true);
+	}
+}
+
+float UEMSAutosaveSubsystem::GetPeriodicAutosaveInterval() const
+{
+	return ResolvePeriodicAutosaveInterval();
 }
 
 void UEMSAutosaveSubsystem::ConfigureWorldTimers(UWorld* World)
@@ -2135,7 +1933,7 @@ void UEMSAutosaveSubsystem::ConfigureWorldTimers(UWorld* World)
 	World->GetTimerManager().ClearTimer(PeriodicTimer);
 	World->GetTimerManager().ClearTimer(MapLoadTimer);
 	MapLoadAutosaveWaitStartSeconds = -1.0;
-	// Menu and loading maps never save, so their automatic triggers are not armed at all.
+
 	if (Settings->IsMapExcluded(World))
 	{
 		return;
@@ -2143,14 +1941,21 @@ void UEMSAutosaveSubsystem::ConfigureWorldTimers(UWorld* World)
 	const float PeriodicInterval = ResolvePeriodicAutosaveInterval();
 	if (Settings->bEnableAutosave && PeriodicInterval > 0.0f)
 	{
-		World->GetTimerManager().SetTimer(PeriodicTimer, this, &UEMSAutosaveSubsystem::HandlePeriodicAutosave, PeriodicInterval, true);
+		World->GetTimerManager().SetTimer(
+			PeriodicTimer,
+			this,
+			&UEMSAutosaveSubsystem::HandlePeriodicAutosave,
+			PeriodicInterval,
+			true);
 	}
-	if (Settings->bEnableAutosave
-		&& Settings->bAutosaveAfterMapLoad
-		&& !bCheckpointLoadAfterTravel
-		&& !bSaveLoadAfterTravel)
+	if (Settings->bEnableAutosave && Settings->bAutosaveAfterMapLoad && !Op.IsTraveling())
 	{
-		World->GetTimerManager().SetTimer(MapLoadTimer, this, &UEMSAutosaveSubsystem::HandleMapLoadAutosave, FMath::Max(0.01f, Settings->MapLoadAutosaveDelay), false);
+		World->GetTimerManager().SetTimer(
+			MapLoadTimer,
+			this,
+			&UEMSAutosaveSubsystem::HandleMapLoadAutosave,
+			FMath::Max(0.01f, Settings->MapLoadAutosaveDelay),
+			false);
 	}
 }
 
@@ -2161,19 +1966,18 @@ void UEMSAutosaveSubsystem::HandlePeriodicAutosave()
 		if (!bReportedUnloadedProgressSkip)
 		{
 			bReportedUnloadedProgressSkip = true;
-			LogMessage(TEXT("Periodic autosave skipped: this profile has saved progress that has not been loaded in this session. It resumes after the first load or save. See Automatic Saves Require Loaded Progress."), true);
+			LogMessage(TEXT("Periodic autosave skipped: this profile has saved progress that has not been loaded in this session. It resumes after the first load or save."), true);
 		}
 		return;
 	}
-	RequestAutosave(PeriodicAutosaveReason);
+	RequestAutosave(EMSAutosaveSubsystemPrivate::PeriodicAutosaveReason);
 }
 
 void UEMSAutosaveSubsystem::HandleMapLoadAutosave()
 {
 	UWorld* World = GetWorld();
 	if (bIsShuttingDown
-		|| IsCheckpointLoadInProgress()
-		|| IsSaveLoadInProgress()
+		|| !Op.IsIdle()
 		|| !World
 		|| !World->IsGameWorld()
 		|| World->bIsTearingDown
@@ -2188,13 +1992,11 @@ void UEMSAutosaveSubsystem::HandleMapLoadAutosave()
 			MapLoadTimer,
 			this,
 			&UEMSAutosaveSubsystem::HandleMapLoadAutosave,
-			MapLoadAutosaveRetryDelay,
+			EMSAutosaveSubsystemPrivate::MapLoadAutosaveRetryDelay,
 			false);
 		return;
 	}
 
-	// The game's own load usually starts within Begin Play, but may be a few frames or a
-	// menu choice away. Wait for it briefly instead of saving the unloaded map over it.
 	if (WouldOverwriteUnloadedProgress())
 	{
 		const double Now = FPlatformTime::Seconds();
@@ -2202,23 +2004,23 @@ void UEMSAutosaveSubsystem::HandleMapLoadAutosave()
 		{
 			MapLoadAutosaveWaitStartSeconds = Now;
 		}
-		if (Now - MapLoadAutosaveWaitStartSeconds < MaxUnloadedProgressWaitSeconds)
+		if (Now - MapLoadAutosaveWaitStartSeconds < EMSAutosaveSubsystemPrivate::MaxUnloadedProgressWaitSeconds)
 		{
 			World->GetTimerManager().SetTimer(
 				MapLoadTimer,
 				this,
 				&UEMSAutosaveSubsystem::HandleMapLoadAutosave,
-				UnloadedProgressRetryDelay,
+				EMSAutosaveSubsystemPrivate::UnloadedProgressRetryDelay,
 				false);
 			return;
 		}
 		MapLoadAutosaveWaitStartSeconds = -1.0;
-		LogMessage(TEXT("Autosave After Map Load skipped: this profile has saved progress that has not been loaded in this session. See Automatic Saves Require Loaded Progress."), true);
+		LogMessage(TEXT("Autosave After Map Load skipped: this profile has saved progress that has not been loaded in this session."), true);
 		return;
 	}
 	MapLoadAutosaveWaitStartSeconds = -1.0;
 
-	RequestAutosave(MapLoadAutosaveReason);
+	RequestAutosave(EMSAutosaveSubsystemPrivate::MapLoadAutosaveReason);
 }
 
 void UEMSAutosaveSubsystem::LogMessage(const FString& Message, const bool bWarning) const

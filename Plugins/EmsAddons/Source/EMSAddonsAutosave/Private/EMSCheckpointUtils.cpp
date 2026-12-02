@@ -36,8 +36,7 @@ bool EMSCheckpoint::IsSameWorld(const UWorld* World, const FSoftObjectPath& Worl
 		return true;
 	}
 
-	// Honor EMS Level Redirects so checkpoints saved before a map rename still match the renamed world,
-	// whether a redirect entry maps to a full object path (/Game/Maps/New.New) or a package path (/Game/Maps/New).
+	// Honor EMS Level Redirects so checkpoints saved before a map rename still match the renamed world.
 	const FString ResolvedPackage = EMSAutosaveMapTravel::ResolveLevelPackage(WorldPath.ToString());
 	if (!ResolvedPackage.IsEmpty() && CurrentPackage.Equals(ResolvedPackage, ESearchCase::IgnoreCase))
 	{
@@ -51,21 +50,7 @@ bool EMSCheckpoint::IsSameWorld(const UWorld* World, const FSoftObjectPath& Worl
 			|| ReversedCurrent.Equals(TargetPackage, ESearchCase::IgnoreCase));
 }
 
-bool EMSCheckpoint::IsLoadableLegacyRecord(const UEMSCheckpointSaveGame* Save)
-{
-	return Save
-		&& Save->bHasCheckpoint
-		&& Save->LatestCheckpoint.Version == FEMSCheckpointRecord::LegacyVersion
-		&& Save->LatestCheckpoint.CheckpointId.IsValid()
-		&& !Save->LatestCheckpoint.World.IsNull()
-		&& Save->CheckpointGeneration.IsValid()
-		&& Save->CheckpointGeneration == Save->SaveGeneration;
-}
-
-bool EMSCheckpoint::ResolveRecord(
-	const UEMSCheckpointSaveGame* Save,
-	const FString& HolderSlot,
-	FEMSCheckpointRecord& OutRecord)
+bool EMSCheckpoint::ResolveRecord(const UEMSCheckpointSaveGame* Save, FEMSCheckpointRecord& OutRecord)
 {
 	OutRecord = FEMSCheckpointRecord();
 	if (!Save || !Save->bHasCheckpoint)
@@ -74,18 +59,10 @@ bool EMSCheckpoint::ResolveRecord(
 	}
 
 	FEMSCheckpointRecord Record = Save->LatestCheckpoint;
-
-	// Loading a soft object path in PIE adds the PIE prefix to it. Records always store and
-	// compare the plain world path (see GetWorldAssetPath), so remove it again.
+	// Loading a soft object path in PIE adds the PIE prefix to it; keep records PIE-free.
 	if (!Record.World.IsNull())
 	{
 		Record.World = FSoftObjectPath(UWorld::RemovePIEPrefix(Record.World.ToString()));
-	}
-
-	if (IsLoadableLegacyRecord(Save))
-	{
-		Record.Version = FEMSCheckpointRecord::CurrentVersion;
-		Record.SaveSlot = HolderSlot;
 	}
 
 	if (!Record.IsValid())

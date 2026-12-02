@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.5 - 2026-12-02
+
+### Changed
+
+- **Autosave and Checkpoints:** streamlined the subsystem around a single explicit operation state machine (`Idle`, `Saving`, `FinishingPausedSave`, `TravelingToLoadSave`, `LoadingSave`, `TravelingToLoadCheckpoint`, `LoadingCheckpoint`), using a timer to watch addon-owned tasks and reducing re-entrancy complexity without requiring any changes to Easy Multi Save.
+- **Autosave and Checkpoints:** removed **Autosave When Leaving Map**, paused-streaming auto-unpause/2-second waiting, playable `_bak0` backup continuation (EMS manages backups transparently while addon operations refuse reserved `_bak0` slot/user names), the `.ini` crash-recovery journal / unavailable-slot registry (use **Autosave Slot Count** `2` or more for mid-save crash resilience), external `Begin Play` load adoption (gate custom `Begin Play` loads with **Is Save Load In Progress** / **Is Checkpoint Load In Progress**), and legacy 1.1 checkpoint migration. [Upgrade notes](../../Docs/AUTOSAVE_CHECKPOINTS.md#upgrading-from-143)
+
+### Fixed
+
+- **Autosave and Checkpoints** report the result of a paused save after EMS restores pause, so a save started by the callback can finish.
+- **Autosave and Checkpoints:** failed saves, map travel, and orderly shutdown roll back overwrites of existing slots (including after EMS user switches), preserving the previous save and its EMS backups. A failed save into a new slot discards the incomplete target. Load nodes refuse requests while a rollback is pending for the selected EMS user.
+- **Autosave and Checkpoints:** reject damaged archive headers that EMS could otherwise try to decompress as legacy saves, require a checkpoint's own record to be readable in a non-reserved primary slot, and drop unreadable, invalid, or rejected internal checkpoint records instead of carrying stale backups or blocking subsequent saves. Slot lists omit entries without slot info and refuse read-only backup users. Load nodes refuse damaged data with no usable backup and archives saved under an incompatible EMS **Multi-Level Saving** mode before travel, so a partial EMS load can no longer report success in these cases.
+- **Autosave and Checkpoints:** EMS **Auto Backup Previous Data** is preserved across replaced carried custom files (including duplicate/aliased file entries), checkpoint records, and streaming `Level` overwrites (when `Level` is enabled in **Save Data Flags**), and metadata / carried-file reads fall back transparently to `_bak0` backups when a primary file is corrupt. Selecting a reserved `_bak0` slot on Desktop is refused consistently across all addon save, list, and checkpoint operations.
+- **Autosave and Checkpoints:** completed saves mark the current slot live for the session so checkpoints streaming back in or re-entered after later autosaves never lock themselves; queued checkpoints wait until their own save starts before marking **Was Activated This Session** so intervening saves cannot lock uncommitted **Trigger Once** checkpoints; checkpoint actors update synchronously before **On Checkpoint Loaded** broadcasts so listeners calling **Reset Checkpoint** or **Activate Checkpoint** are never clobbered; and **On Autosave Completed** fires before **On Checkpoint Committed** so re-entrant saves keep balanced start/complete pairs.
+- **Autosave and Checkpoints:** a failed or world-cleanup-interrupted same-map **Load Last Checkpoint** restores the previous slot and clears load-in-progress state before refreshing checkpoint triggers, `Load Save` / `Load Last Checkpoint` defer `ClearUserData` until the EMS load task actually starts (preserving live streaming caches on travel failure and keeping multi-level `SlotInfo.Levels` history intact), and addon-owned EMS save and load tasks register with the Game Instance and run a lightweight watchdog to recover cleanly if EMS destroys a task without broadcasting.
+- **Autosave and Checkpoints:** **Set Save Slot Display Name** preserves existing EMS auto-backups, repeatable checkpoints persist `Was Activated This Session` across late-streaming World Partition cell loads, and `AEMSCheckpoint::EndPlay` clears any unclaimed restore-placement flag across hidden-level stream-out/stream-in cycles.
+
 ## 1.4.3 - 2026-12-01
 
 ### Fixed

@@ -8,7 +8,7 @@
 
 class UWorld;
 
-/** Project-wide configuration for the EMS Addons checkpoint and autosave helper. */
+/** Project-wide configuration for the EMS Addons autosave and checkpoint subsystem. */
 UCLASS(Config = Game, DefaultConfig, meta = (DisplayName = "Autosave and Checkpoints"))
 class EMSADDONSAUTOSAVE_API UEMSAutosaveSettings : public UDeveloperSettings
 {
@@ -19,23 +19,22 @@ public:
 
 	/**
 	 * Enables the general autosave helper, including Request Autosave and automatic triggers.
-	 * Checkpoints always save when activated; normal EMS save/load calls are independent as well.
+	 * Manual saves and checkpoints always work regardless of this flag.
 	 */
 	UPROPERTY(Config, EditAnywhere, Category = "General")
 	bool bEnableAutosave = true;
 
 	/**
-	 * EMS data groups saved and loaded by the checkpoint/autosave helper.
+	 * EMS data groups saved and loaded by the autosave and checkpoint subsystem.
 	 * This only controls operations started by this addon; it does not change EMS project settings.
 	 */
 	UPROPERTY(Config, EditAnywhere, Category = "General", meta = (Bitmask, BitmaskEnum = "/Script/EasyMultiSave.ESaveTypeFlags"))
 	int32 SaveDataFlags = static_cast<int32>(ESaveTypeFlags::SF_Player) | static_cast<int32>(ESaveTypeFlags::SF_Level);
 
 	/**
-	 * Maps on which the addon never saves, such as the main menu, front-end and loading maps.
-	 * EMS keeps the last played slot current, so a save on such a map would write that map into the player's profile.
-	 * Request Autosave, the automatic triggers (Autosave When Leaving Map checks the map being left),
-	 * Manual Save and checkpoint activation are refused there. Load Save and Load Last Checkpoint still work.
+	 * Maps on which the addon never saves, such as main menus, front-end, and loading maps.
+	 * Request Autosave, automatic triggers, Manual Save, and checkpoint activation are refused there.
+	 * Load Save and Load Last Checkpoint still work.
 	 */
 	UPROPERTY(Config, EditAnywhere, Category = "General", meta = (AllowedClasses = "/Script/Engine.World"))
 	TArray<TSoftObjectPtr<UWorld>> ExcludedMaps;
@@ -66,17 +65,9 @@ public:
 	float MapLoadAutosaveDelay = 1.0f;
 
 	/**
-	 * Saves the configured EMS data synchronously immediately before normal map travel begins.
-	 * Off by default because the save can briefly hitch while the current map is still valid.
-	 */
-	UPROPERTY(Config, EditAnywhere, Category = "Automatic Triggers")
-	bool bAutosaveWhenLeavingMap = false;
-
-	/**
 	 * Keeps the periodic and after-map-load triggers from saving while the profile holds saved progress
 	 * that this game session has neither loaded nor written, such as right after the game starts.
-	 * Without it, such a save stores the freshly opened map as the newest save of the profile.
-	 * Request Autosave, Manual Save and checkpoints are explicit and never held back.
+	 * Request Autosave, Manual Save, and checkpoints are explicit and never held back.
 	 */
 	UPROPERTY(Config, EditAnywhere, Category = "Automatic Triggers")
 	bool bAutomaticSavesRequireLoadedProgress = true;
@@ -86,7 +77,7 @@ public:
 
 	/**
 	 * Number of rotating autosave slots per profile.
-	 * Zero: autosaves write the profile slot itself ("<Profile>"), as in 1.1.
+	 * Zero: autosaves write the profile slot itself ("<Profile>").
 	 * N: autosaves write lowercase "<profile>_autosave_0" to "<profile>_autosave_<N-1>", replacing the oldest.
 	 * Every autosave makes its slot the current EMS slot, so a normal EMS load continues from the newest save.
 	 */

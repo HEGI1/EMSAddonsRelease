@@ -3,7 +3,6 @@
 
 #include "Algo/AllOf.h"
 #include "EMSAddonsAuthority.h"
-#include "EMSAsyncLoadGame.h"
 #include "EMSAutosaveMapTravel.h"
 #include "EMSAutosaveSettings.h"
 #include "EMSCheckpointSaveGame.h"
@@ -13,45 +12,39 @@
 #include "EMSLevel.h"
 #include "EMSMisc.h"
 #include "EMSObject.h"
-#include "EMSObjectAdv.h"
 #include "EMSPaths.h"
 #include "EMSPluginSettings.h"
-#include "EMSVersion.h"
 #include "EMSSaveSlotMetadata.h"
+#include "EMSVersion.h"
 #include "Engine/Engine.h"
-#include "Engine/GameInstance.h"
 #include "Engine/World.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformTime.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/PackageName.h"
-#include "TimerManager.h"
-#include "UObject/UObjectIterator.h"
+#include "Misc/Paths.h"
+#include "PlatformFeatures.h"
+#include "SaveGameSystem.h"
+#include "Serialization/MemoryReader.h"
+#include "UObject/ObjectVersion.h"
 #include "UObject/Package.h"
 
 /*
-Save slots are ordinary EMS slots of one profile:
+Save slots are ordinary EMS slots grouped by profile:
 
-  <Profile>                          autosave with Autosave Slot Count 0 (1.1 behavior)
+  <Profile>                          autosave with Autosave Slot Count 0
   <profile>_autosave_<0..N-1>        rotating autosaves, oldest replaced first
   <profile>_manual_<name>            Manual Save
-  <profile>_checkpoint[_<name>]      checkpoint saves, named on the checkpoint actor
+  <profile>_checkpoint[_<name>]      checkpoint saves
 
-A save switches the current EMS slot to its target and runs a normal EMS save there.
-EMS keeps its multi-level memory and its streaming cache across any switch, so the new slot
-receives the complete session. EMS only keeps restoring streamed World Partition cells and
-sub-levels from that cache when the new slot has no Level data; switching to a slot with Level
-data stops memory restoration until that slot's Level file is loaded or saved. A save therefore
-removes the stale Level data of the slot it replaces before switching to it. Loading switches
-the slot the normal way, which makes EMS read the slot from disk.
-
-EMS backups (Get Backup Name: "<slot>_bak0", "bak0_<slot>" on consoles) are read-only. A backup
-can be loaded and belongs to the profile of its primary slot, but no addon save ever writes into
-one, and no name is accepted that EMS would resolve to one. A save that continues a loaded backup
-into the slot it backs up first restores the backup onto that slot, so EMS's auto backup of the
-slot's previous files never replaces the loaded backup.
+EMS reserved slot names (such as read-only "_bak0" backups) and backup users are never written to
+or loaded by addon operations; EMS manages auto-backups transparently on disk.
 */
 
-namespace
+namespace EMSAutosaveSlotsPrivate
 {
+	const FName ManualSaveReason(TEXT("Manual"));
+
 	/** How EMS stores a fixed name part on this platform. Console file systems replace '_'. */
 	FString StoredPart(const TCHAR* RawPart)
 	{
@@ -59,14 +52,12 @@ namespace
 		return Wrapped.Len() > 2 ? Wrapped.Mid(1, Wrapped.Len() - 2) : FString();
 	}
 
-	/** Leftmost position where Marker is followed by a remainder Accept takes, or INDEX_NONE. */
 	int32 FindMarker(const FString& Name, const FString& Marker, TFunctionRef<bool(const FString&)> Accept)
 	{
 		if (Marker.IsEmpty())
 		{
 			return INDEX_NONE;
 		}
-
 		int32 SearchFrom = 1;
 		while (SearchFrom < Name.Len())
 		{
@@ -87,30 +78,105 @@ namespace
 	int32 GetConfiguredAutosaveSlotCount()
 	{
 		const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-		return Settings
-			? FMath::Clamp(Settings->AutosaveSlotCount, 0, UEMSAutosaveSettings::MaxAutosaveSlots)
-			: 0;
+		return Settings ? FMath::Clamp(Settings->AutosaveSlotCount, 0, UEMSAutosaveSettings::MaxAutosaveSlots) : 0;
 	}
 
-	FDateTime GetSlotTime(UEMSObject* EMS, const FString& SlotName)
-	{
-		const UEMSInfoSaveGame* Info = EMS->GetSlotInfoObject(SlotName);
-		return Info ? Info->SlotInfo.TimeStamp : FDateTime::MinValue();
-	}
-
-	/**
-	 * False when EMS stores nothing of Name, such as "??": it removes characters a file name cannot hold.
-	 * A slot ID ending in its marker is not recognized as that profile's save (see Get Slot Profile).
-	 */
 	bool HasStoredNamePart(const FString& Name)
 	{
 		return FSavePaths::ValidateSaveName(FString(TEXT("A")) + Name.TrimStartAndEnd()).Len() > 1;
 	}
 
-	/** True when EMS reserves the slot ID, for example for a backup. Such a slot is never an addon save target. */
 	bool IsReservedSlot(const FString& SlotName)
 	{
 		return FSavePaths::IsSlotNameReserved(FSavePaths::ValidateSaveName(SlotName));
+	}
+
+	bool IsReservedCustomFile(const FString& ValidFileName)
+	{
+		// Matches FSavePaths::IsFileNameReserved without emitting an EMS Error log on every save.
+		return ValidFileName.Equals(EMS::PlayerSuffix, ESearchCase::IgnoreCase)
+			|| ValidFileName.Equals(EMS::ActorSuffix, ESearchCase::IgnoreCase)
+			|| ValidFileName.Equals(EMS::SlotSuffix, ESearchCase::IgnoreCase)
+			|| ValidFileName.Equals(EMS::ThumbSuffix, ESearchCase::IgnoreCase);
+	}
+
+	uint32 ReadArchiveTag(const TArray<uint8>& Data)
+	{
+		uint32 Tag = 0;
+		if (Data.Num() >= sizeof(Tag))
+		{
+			FMemory::Memcpy(&Tag, Data.GetData(), sizeof(Tag));
+		}
+		return Tag;
+	}
+
+	bool HasMinimalArchiveHeader(const TArray<uint8>& Data)
+	{
+		// Matches FSaveFileIntegrity::IsZeroData so rollback knows whether SaveToFile will accept Data.
+		constexpr int32 MinSize = sizeof(uint32) * 3;
+		return Data.Num() >= MinSize && ReadArchiveTag(Data) != 0;
+	}
+
+	bool IsLegacyArchive(const FString& Path, const TArray<uint8>& Data)
+	{
+		if (FSettingHelpers::IsConsoleFileSystem())
+		{
+			// A modern footer can still identify a modern file whose header tag is damaged.
+			constexpr int32 FooterSize = 2 * sizeof(uint32);
+			uint32 FooterTag = 0;
+			if (Data.Num() >= FooterSize)
+			{
+				FMemory::Memcpy(&FooterTag, Data.GetData() + Data.Num() - FooterSize, sizeof(FooterTag));
+			}
+			return FooterTag != EMS::FOOTER_TAG && FSaveFileIntegrity::VerifyLocalFile(Path, Data);
+		}
+		// Desktop archives predating the EMS header start with Unreal's compressed archive tag.
+		// A damaged EMS header must never be treated as legacy compressed data.
+		const uint32 Tag = ReadArchiveTag(Data);
+		return Data.Num() >= 3 * sizeof(uint64) && (Tag == PACKAGE_FILE_TAG || Tag == PACKAGE_FILE_TAG_SWAPPED);
+	}
+
+	bool HasCompatibleMultiLevelHeader(const FString& Path, const TArray<uint8>& Data)
+	{
+		FSaveHeader Header;
+		FMemoryReader Reader(Data);
+		Reader << Header;
+		return !Reader.IsError() && FSaveFileIntegrity::HasMultiLevelCompatibility(FFileContext(0, Path), Header);
+	}
+
+	bool CanOpenArchive(const FString& Path)
+	{
+		TArray<uint8> Data;
+		const EFileValidity Status = FSaveFileIntegrity::LoadFromFile(FFileContext(0, Path), Data);
+		if (Status == EFileValidity::FILE_MISSING)
+		{
+			return true;
+		}
+		if (Status == EFileValidity::FILE_VALID)
+		{
+			if (FSaveFileIntegrity::VerifyCloudFile(Path, Data))
+			{
+				// EMS stops without trying a backup when a valid primary has an incompatible Multi-Level mode.
+				return HasCompatibleMultiLevelHeader(Path, Data);
+			}
+			if (IsLegacyArchive(Path, Data))
+			{
+				return true;
+			}
+			if (ReadArchiveTag(Data) != EMS::HEADER_TAG)
+			{
+				// EMS would decompress it as a legacy file before attempting any backup.
+				return false;
+			}
+		}
+
+		const FString BackupPath = FSavePaths::GetBackupSavePath(Path);
+		const EFileValidity BackupStatus = FSaveFileIntegrity::LoadFromFile(FFileContext(0, BackupPath), Data);
+		// EMS can report a combined load as successful when only one data group loaded.
+		// Require a usable fallback for a damaged file before starting the load.
+		return BackupStatus == EFileValidity::FILE_VALID
+			&& ((FSaveFileIntegrity::VerifyCloudFile(BackupPath, Data) && HasCompatibleMultiLevelHeader(BackupPath, Data))
+				|| IsLegacyArchive(BackupPath, Data));
 	}
 
 	FString ResolveExistingSlot(const TArray<FString>& Slots, const FString& SlotName)
@@ -135,35 +201,64 @@ bool UEMSAutosaveSubsystem::HasValidSaveDataFlags(const int32 SaveDataFlags)
 	return SaveDataFlags > 0 && (EMSFLAG::IsPlayer(SaveDataFlags) || EMSFLAG::IsLevel(SaveDataFlags));
 }
 
-bool UEMSAutosaveSubsystem::BackUpSaveFileForReplacement(const FString& SavePath)
+bool UEMSAutosaveSubsystem::IsCurrentSaveContext(const UEMSObject* EMS, const FString& Slot, const FString& User)
 {
-	const FFileContext Target(0, SavePath);
-	TArray<uint8> Previous;
-	if (FSaveFileIntegrity::LoadFromFile(Target, Previous) != EFileValidity::FILE_VALID)
-	{
-		return true;
-	}
+	return EMS
+		&& EMS->GetCurrentSaveUserName().Equals(User, ESearchCase::IgnoreCase)
+		&& EMS->GetCurrentSaveGameName().Equals(Slot, ESearchCase::IgnoreCase);
+}
 
-	const FFileContext Backup(Target.Player, FSavePaths::GetBackupSavePath(Target.Path));
-	if (FSaveFileIntegrity::VerifyCloudFile(Target.Path, Previous))
-	{
-		return FSaveFileIntegrity::SaveToFile(Backup, Previous);
-	}
-	if (!FSaveFileIntegrity::VerifyLocalFile(Target.Path, Previous))
-	{
-		return true;
-	}
+bool UEMSAutosaveSubsystem::IsBackupSaveUserSelected(const UEMSObject* EMS)
+{
+	const FString User = EMS ? EMS->GetCurrentSaveUserName() : FString();
+	return !User.IsEmpty() && FSavePaths::IsBackupSavePath(FSavePaths::ValidateSaveName(User));
+}
 
-	// A headerless primary may be older data or a damaged modern file.
-	// Keep a healthy or currently unreadable backup in either case.
-	TArray<uint8> Existing;
-	const EFileValidity BackupValidity = FSaveFileIntegrity::LoadFromFile(Backup, Existing);
-	if (BackupValidity != EFileValidity::FILE_MISSING
-		&& (BackupValidity != EFileValidity::FILE_VALID || FSaveFileIntegrity::VerifyCloudFile(Backup.Path, Existing)))
+bool UEMSAutosaveSubsystem::IsReservedSlotName(const FString& SlotName)
+{
+	return EMSAutosaveSlotsPrivate::IsReservedSlot(SlotName);
+}
+
+void UEMSAutosaveSubsystem::BackupFileIfEnabled(const FString& Path)
+{
+	if (UEMSPluginSettings::Get()->bAutoBackup && !Path.IsEmpty())
 	{
-		return true;
+		FSaveFileIntegrity::PerformAutoBackup(FFileContext(0, Path));
 	}
-	return FSaveFileIntegrity::SaveToFile(Backup, Previous);
+}
+
+bool UEMSAutosaveSubsystem::CanWriteAddonSave(const FString& TargetSlot, const TCHAR* Operation) const
+{
+	const UEMSObject* EMS = GetEMSObject();
+	if (!EMS)
+	{
+		return false;
+	}
+	if (IsBackupSaveUserSelected(EMS))
+	{
+		LogMessage(FString::Printf(
+			TEXT("%s refused: the current EMS Save User %s is a read-only backup."),
+			Operation,
+			*EMS->GetCurrentSaveUserName()), true);
+		return false;
+	}
+	if (EMSAutosaveSlotsPrivate::IsReservedSlot(EMS->GetCurrentSaveGameName()))
+	{
+		LogMessage(FString::Printf(
+			TEXT("%s refused: the current EMS Save Slot %s is a read-only backup or reserved slot."),
+			Operation,
+			*EMS->GetCurrentSaveGameName()), true);
+		return false;
+	}
+	if (TargetSlot.TrimStartAndEnd().IsEmpty() || EMSAutosaveSlotsPrivate::IsReservedSlot(TargetSlot))
+	{
+		LogMessage(FString::Printf(
+			TEXT("%s refused: EMS reserves the slot name %s."),
+			Operation,
+			*FSavePaths::ValidateSaveName(TargetSlot)), true);
+		return false;
+	}
+	return true;
 }
 
 bool UEMSAutosaveSubsystem::DeleteCustomSaveFile(UEMSObject& EMS, const FString& Slot, const FString& File)
@@ -174,6 +269,237 @@ bool UEMSAutosaveSubsystem::DeleteCustomSaveFile(UEMSObject& EMS, const FString&
 	Handle->bUseSaveSlot = true;
 	EMS.DeleteCustomSave(Handle);
 	return !EMS.DoesCustomSaveExist(Slot, File);
+}
+
+UEMSInfoSaveGame* UEMSAutosaveSubsystem::ReadSlotInfoSafe(
+	UEMSObject& EMS, const FString& SlotName, const bool bAllowBackupFallback)
+{
+	const FString ValidSlot = FSavePaths::ValidateSaveName(SlotName.IsEmpty() ? EMS.GetCurrentSaveGameName() : SlotName);
+	if (ValidSlot.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	const FString PrimaryPath = EMS.SlotInfoSaveFile(ValidSlot);
+	TArray<uint8> PrimaryData;
+	const EFileValidity PrimaryValidity = FSaveFileIntegrity::LoadFromFile(FFileContext(0, PrimaryPath), PrimaryData);
+	if (PrimaryValidity == EFileValidity::FILE_MISSING)
+	{
+		return nullptr;
+	}
+	if (PrimaryValidity == EFileValidity::FILE_VALID
+		&& (FSaveFileIntegrity::VerifyCloudFile(PrimaryPath, PrimaryData)
+			|| EMSAutosaveSlotsPrivate::IsLegacyArchive(PrimaryPath, PrimaryData)))
+	{
+		return EMS.GetSlotInfoObject(ValidSlot);
+	}
+
+	// Primary Slot.sav exists on disk but failed integrity verification. Evict any stale cache entry
+	// and never feed unverified/headerless bytes into EMS's pre-177 Desktop decompressor (fatal assert).
+	EMS.ClearCachedSaveSlot(ValidSlot);
+
+	if (bAllowBackupFallback && !EMSAutosaveSlotsPrivate::IsReservedSlot(ValidSlot))
+	{
+		const FString BackupSlot = FSavePaths::GetBackupFileName(ValidSlot);
+		const FString BackupPath = EMS.SlotInfoSaveFile(BackupSlot);
+		TArray<uint8> BackupData;
+		if (FSaveFileIntegrity::LoadFromFile(FFileContext(0, BackupPath), BackupData) == EFileValidity::FILE_VALID
+			&& (FSaveFileIntegrity::VerifyCloudFile(BackupPath, BackupData)
+				|| EMSAutosaveSlotsPrivate::IsLegacyArchive(BackupPath, BackupData)))
+		{
+			EMS.ClearCachedSaveSlot(BackupSlot);
+			return EMS.GetSlotInfoObject(BackupSlot);
+		}
+	}
+
+	return nullptr;
+}
+
+bool UEMSAutosaveSubsystem::SaveCustomWithoutSlotInfoStamp(
+	UEMSObject& EMS, UEMSCustomSaveGame* Save, const bool bPreserveExistingBackup)
+{
+	if (!Save)
+	{
+		return false;
+	}
+	bool bDummyAutoBackup = false;
+	UEMSPluginSettings* PluginSettings = GetMutableDefault<UEMSPluginSettings>();
+	TGuardValue<bool> KeepBackup(
+		PluginSettings ? PluginSettings->bAutoBackup : bDummyAutoBackup,
+		(PluginSettings && !bPreserveExistingBackup) ? PluginSettings->bAutoBackup : false);
+
+	if (!Save->bUseSaveSlot)
+	{
+		return EMS.SaveCustom(Save);
+	}
+
+	const FString ValidSlot = FSavePaths::ValidateSaveName(Save->SlotName);
+	if (ValidSlot.IsEmpty())
+	{
+		return false;
+	}
+
+	if (!EMS.DoesSaveSlotExist(ValidSlot))
+	{
+		return EMS.SaveCustom(Save);
+	}
+
+	UEMSInfoSaveGame* Info = ReadSlotInfoSafe(EMS, ValidSlot, /*bAllowBackupFallback=*/false);
+	if (!Info)
+	{
+		// EMS.SaveCustom() calls SaveSlotInfoObject() -> GetSlotInfoObject(), which would crash on
+		// header-corrupted primary Slot.sav. Refuse cleanly instead of triggering EMS's legacy path.
+		return false;
+	}
+	// Hold EMS's redundant-write throttle so custom-only updates never bump SlotInfo's timestamp.
+	TGuardValue<double> SlotInfoThrottle(Info->LastSaveAttemptTime, DBL_MAX);
+	return EMS.SaveCustom(Save);
+}
+
+const UEMSSaveSlotMetadata* UEMSAutosaveSubsystem::ReadSlotMetadata(UEMSObject& EMS, const FString& Slot)
+{
+	const FString ValidSlot = FSavePaths::ValidateSaveName(Slot);
+	if (ValidSlot.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	const FString& File = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
+	const FString PrimaryPath = EMS.CustomSaveFile(File, ValidSlot);
+	TArray<uint8> PrimaryData;
+	const EFileValidity PrimaryValidity = FSaveFileIntegrity::LoadFromFile(FFileContext(0, PrimaryPath), PrimaryData);
+	if (PrimaryValidity == EFileValidity::FILE_MISSING)
+	{
+		return nullptr;
+	}
+
+	auto TryLoadVerified = [&EMS, &File](const FString& CandidateSlot, const FString& Path, const TArray<uint8>& Data) -> const UEMSSaveSlotMetadata*
+	{
+		if (!FSaveFileIntegrity::VerifyCloudFile(Path, Data))
+		{
+			return nullptr;
+		}
+		EMS.ClearCachedCustomSave(CandidateSlot, File);
+		const UEMSSaveSlotMetadata* Metadata = Cast<UEMSSaveSlotMetadata>(
+			EMS.GetCustomSave(UEMSSaveSlotMetadata::StaticClass(), CandidateSlot, File, false));
+		return Metadata && Metadata->HasLoadedMetadata() ? Metadata : nullptr;
+	};
+
+	// Pre-verify with VerifyCloudFile before GetCustomSave so garbage bytes without an EMS header
+	// never hit EMS's pre-177 legacy decompressor (which asserts fatally on invalid compressed headers).
+	if (PrimaryValidity == EFileValidity::FILE_VALID)
+	{
+		if (const UEMSSaveSlotMetadata* Primary = TryLoadVerified(ValidSlot, PrimaryPath, PrimaryData))
+		{
+			return Primary;
+		}
+	}
+
+	if (EMSAutosaveSlotsPrivate::IsReservedSlot(ValidSlot))
+	{
+		return nullptr;
+	}
+
+	const FString BackupSlot = FSavePaths::GetBackupFileName(ValidSlot);
+	const FString BackupPath = EMS.CustomSaveFile(File, BackupSlot);
+	TArray<uint8> BackupData;
+	if (FSaveFileIntegrity::LoadFromFile(FFileContext(0, BackupPath), BackupData) != EFileValidity::FILE_VALID)
+	{
+		return nullptr;
+	}
+	return TryLoadVerified(BackupSlot, BackupPath, BackupData);
+}
+
+UEMSCheckpointSaveGame* UEMSAutosaveSubsystem::ReadCheckpointSave(UEMSObject& EMS, const FString& SaveSlot, bool* bOutUsedBackup)
+{
+	if (bOutUsedBackup)
+	{
+		*bOutUsedBackup = false;
+	}
+	const FString ResolvedSlot = FSavePaths::ValidateSaveName(SaveSlot.IsEmpty() ? EMS.GetCurrentSaveGameName() : SaveSlot);
+	if (ResolvedSlot.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
+	const FString PrimaryPath = EMS.CustomSaveFile(RecordFile, ResolvedSlot);
+	TArray<uint8> PrimaryData;
+	const EFileValidity PrimaryValidity = FSaveFileIntegrity::LoadFromFile(FFileContext(0, PrimaryPath), PrimaryData);
+	if (PrimaryValidity == EFileValidity::FILE_MISSING)
+	{
+		return nullptr;
+	}
+
+	auto TryLoadVerified = [&EMS, &RecordFile, &ResolvedSlot](const FString& CandidateSlot, const FString& Path, const TArray<uint8>& Data) -> UEMSCheckpointSaveGame*
+	{
+		if (!FSaveFileIntegrity::VerifyCloudFile(Path, Data))
+		{
+			return nullptr;
+		}
+		// Never leave internal checkpoint records in EMS's CachedCustomSaves map.
+		EMS.ClearCachedCustomSave(CandidateSlot, RecordFile);
+		UEMSCheckpointSaveGame* Loaded = Cast<UEMSCheckpointSaveGame>(
+			EMS.GetCustomSave(UEMSCheckpointSaveGame::StaticClass(), CandidateSlot, RecordFile, false));
+		if (Loaded)
+		{
+			Loaded->SlotName = ResolvedSlot;
+		}
+		return Loaded;
+	};
+
+	// Pre-verify with VerifyCloudFile before GetCustomSave so header-corrupted EMSCheckpoint.sav
+	// falls back cleanly to _bak0 instead of crashing inside EMS's pre-177 legacy decompressor.
+	if (PrimaryValidity == EFileValidity::FILE_VALID)
+	{
+		if (UEMSCheckpointSaveGame* Primary = TryLoadVerified(ResolvedSlot, PrimaryPath, PrimaryData))
+		{
+			return Primary;
+		}
+	}
+
+	if (EMSAutosaveSlotsPrivate::IsReservedSlot(ResolvedSlot))
+	{
+		return nullptr;
+	}
+
+	const FString BackupSlot = FSavePaths::GetBackupFileName(ResolvedSlot);
+	const FString BackupPath = EMS.CustomSaveFile(RecordFile, BackupSlot);
+	TArray<uint8> BackupData;
+	if (FSaveFileIntegrity::LoadFromFile(FFileContext(0, BackupPath), BackupData) != EFileValidity::FILE_VALID)
+	{
+		return nullptr;
+	}
+	UEMSCheckpointSaveGame* Backup = TryLoadVerified(BackupSlot, BackupPath, BackupData);
+	if (bOutUsedBackup)
+	{
+		*bOutUsedBackup = Backup != nullptr;
+	}
+	return Backup;
+}
+
+bool UEMSAutosaveSubsystem::WriteCheckpointSave(
+	UEMSObject& EMS,
+	const FString& SaveSlot,
+	const FEMSCheckpointRecord& Record)
+{
+	const FString ValidSlot = FSavePaths::ValidateSaveName(SaveSlot);
+	if (!Record.IsValid() || ValidSlot.IsEmpty() || EMSAutosaveSlotsPrivate::IsReservedSlot(ValidSlot))
+	{
+		return false;
+	}
+
+	UEMSCheckpointSaveGame* Save = NewObject<UEMSCheckpointSaveGame>(GetTransientPackage());
+	if (!Save)
+	{
+		return false;
+	}
+	Save->SlotName = ValidSlot;
+	Save->bHasCheckpoint = true;
+	Save->LatestCheckpoint = Record;
+
+	EMS.ClearCachedCustomSave(ValidSlot, Save->SaveGameName);
+	return SaveCustomWithoutSlotInfoStamp(EMS, Save);
 }
 
 FString UEMSAutosaveSubsystem::MakeAutosaveSlotName(const FString& Profile, const int32 Index)
@@ -188,83 +514,39 @@ FString UEMSAutosaveSubsystem::MakeManualSlotName(const FString& Profile, const 
 
 FString UEMSAutosaveSubsystem::MakeCheckpointSlotName(const FString& Profile, const FString& CheckpointSlotName)
 {
-	// A name EMS stores nothing of selects the default checkpoint slot, like an empty one.
-	// So does a name that would make the slot an EMS backup ("..._bak0"), which is read-only.
 	const FString Name = CheckpointSlotName.TrimStartAndEnd();
 	const FString DefaultSlot = FSavePaths::ValidateSaveName(Profile + TEXT("_checkpoint")).ToLower();
-	if (!HasStoredNamePart(Name))
+	if (!EMSAutosaveSlotsPrivate::HasStoredNamePart(Name))
 	{
 		return DefaultSlot;
 	}
 	const FString NamedSlot = FSavePaths::ValidateSaveName(Profile + TEXT("_checkpoint_") + Name).ToLower();
-	return IsReservedSlot(NamedSlot) ? DefaultSlot : NamedSlot;
-}
-
-FString UEMSAutosaveSubsystem::GetPrimarySlotName(const FString& SlotName)
-{
-	const FString Name = FSavePaths::ValidateSaveName(SlotName);
-	FString Primary;
-	return FSavePaths::GetBackupBaseName(Name, Primary) ? Primary : Name;
-}
-
-bool UEMSAutosaveSubsystem::IsBackupSaveUserSelected(const UEMSObject* EMS)
-{
-	// Mirrors EMS: a Save User whose folder is a backup is read-only for every write.
-	const FString User = EMS ? EMS->GetCurrentSaveUserName() : FString();
-	return !User.IsEmpty() && FSavePaths::IsBackupSavePath(FSavePaths::ValidateSaveName(User));
-}
-
-bool UEMSAutosaveSubsystem::CanWriteAddonSave(const FString& TargetSlot, const TCHAR* Operation) const
-{
-	const UEMSObject* EMS = UEMSObject::Get(this);
-	if (!EMS)
-	{
-		return false;
-	}
-	// Refused before anything is written: preparing a save removes the target's stale Level data and
-	// deletes a failed target, which in a backup would destroy the very data the backup protects.
-	if (IsBackupSaveUserSelected(EMS))
-	{
-		LogMessage(FString::Printf(TEXT("%s refused: the current EMS Save User %s is a read-only backup."),
-			Operation, *EMS->GetCurrentSaveUserName()), true);
-		return false;
-	}
-	if (TargetSlot.TrimStartAndEnd().IsEmpty() || IsReservedSlot(TargetSlot))
-	{
-		LogMessage(FString::Printf(TEXT("%s refused: EMS reserves the slot name %s, for example for a read-only backup."),
-			Operation, *FSavePaths::ValidateSaveName(TargetSlot)), true);
-		return false;
-	}
-	return true;
+	return EMSAutosaveSlotsPrivate::IsReservedSlot(NamedSlot) ? DefaultSlot : NamedSlot;
 }
 
 FString UEMSAutosaveSubsystem::ResolveSaveSlotTarget(const FString& SlotName) const
 {
-	// Preserve existing spelling on case-sensitive save systems. New IDs are
-	// lowercase, but saves made by earlier versions must keep their paths.
-	const UEMSObject* EMS = UEMSObject::Get(this);
-	return EMS ? ResolveExistingSlot(EMS->GetSortedSaveSlots(), SlotName) : SlotName;
+	const UEMSObject* EMS = GetEMSObject();
+	return EMS ? EMSAutosaveSlotsPrivate::ResolveExistingSlot(EMS->GetSortedSaveSlots(), SlotName) : SlotName;
 }
 
 FString UEMSAutosaveSubsystem::GetSlotProfile(const FString& SlotName)
 {
-	// A backup belongs to the profile of the slot it backs up, so a game continued from a
-	// loaded backup keeps saving into that profile instead of starting a new one.
-	const FString Name = GetPrimarySlotName(SlotName);
-	const FString Separator = StoredPart(TEXT("_"));
+	const FString Name = FSavePaths::ValidateSaveName(SlotName);
+	const FString Separator = EMSAutosaveSlotsPrivate::StoredPart(TEXT("_"));
 
-	const int32 Autosave = FindMarker(Name, StoredPart(TEXT("_Autosave_")), [](const FString& Rest)
+	const int32 Autosave = EMSAutosaveSlotsPrivate::FindMarker(Name, EMSAutosaveSlotsPrivate::StoredPart(TEXT("_Autosave_")), [](const FString& Rest)
 	{
 		return !Rest.IsEmpty()
 			&& Rest.Len() <= 2
 			&& Algo::AllOf(Rest, [](const TCHAR Char) { return FChar::IsDigit(Char); })
 			&& FCString::Atoi(*Rest) < UEMSAutosaveSettings::MaxAutosaveSlots;
 	});
-	const int32 Manual = FindMarker(Name, StoredPart(TEXT("_Manual_")), [](const FString& Rest)
+	const int32 Manual = EMSAutosaveSlotsPrivate::FindMarker(Name, EMSAutosaveSlotsPrivate::StoredPart(TEXT("_Manual_")), [](const FString& Rest)
 	{
 		return !Rest.IsEmpty();
 	});
-	const int32 Checkpoint = FindMarker(Name, StoredPart(TEXT("_Checkpoint")), [&Separator](const FString& Rest)
+	const int32 Checkpoint = EMSAutosaveSlotsPrivate::FindMarker(Name, EMSAutosaveSlotsPrivate::StoredPart(TEXT("_Checkpoint")), [&Separator](const FString& Rest)
 	{
 		return Rest.IsEmpty() || (Rest.StartsWith(Separator) && Rest.Len() > Separator.Len());
 	});
@@ -282,29 +564,39 @@ FString UEMSAutosaveSubsystem::GetSlotProfile(const FString& SlotName)
 
 FString UEMSAutosaveSubsystem::GetSaveProfile() const
 {
-	const UEMSObject* EMS = UEMSObject::Get(this);
+	const UEMSObject* EMS = GetEMSObject();
 	return EMS ? GetSlotProfile(EMS->GetCurrentSaveGameName()) : FString();
 }
 
 TArray<FString> UEMSAutosaveSubsystem::GetSaveSlots()
 {
-	TArray<FString> Result;
-	UEMSObject* EMS = UEMSObject::Get(this);
+	FlushPendingRollbacks();
+
+	UEMSObject* EMS = GetEMSObject();
 	const FString Profile = GetSaveProfile();
-	if (!EMS || Profile.IsEmpty())
+	if (!EMS || Profile.IsEmpty() || IsBackupSaveUserSelected(EMS)
+		|| EMSAutosaveSlotsPrivate::IsReservedSlot(EMS->GetCurrentSaveGameName()))
 	{
-		return Result;
+		return {};
 	}
 
-	// EMS lists slots newest first.
+	TArray<FSaveSlotInfo> ProfilesSlots;
 	for (const FString& Slot : EMS->GetSortedSaveSlots())
 	{
-		if (GetSlotProfile(Slot).Equals(Profile, ESearchCase::IgnoreCase) && !IsSlotUnavailable(Slot))
+		if (!EMSAutosaveSlotsPrivate::IsReservedSlot(Slot)
+			&& !IsPendingRollbackSlot(EMS, Slot)
+			&& EMS->DoesSaveSlotExist(Slot)
+			&& GetSlotProfile(Slot).Equals(Profile, ESearchCase::IgnoreCase))
 		{
-			Result.Add(Slot);
+			// Restoring a failed overwrite changes the file's modification time, but the
+			// saved timestamp still identifies where that slot belongs in the Continue list.
+			const UEMSInfoSaveGame* Info = ReadSlotInfoSafe(*EMS, Slot, /*bAllowBackupFallback=*/true);
+			FSaveSlotInfo& SlotEntry = ProfilesSlots.AddDefaulted_GetRef();
+			SlotEntry.Name = Slot;
+			SlotEntry.TimeStamp = Info ? Info->SlotInfo.TimeStamp : FDateTime::MinValue();
 		}
 	}
-	return Result;
+	return FSavePaths::GetSortedSaveSlots(ProfilesSlots);
 }
 
 TArray<FEMSSaveSlotDetails> UEMSAutosaveSubsystem::GetSaveSlotsWithDetails()
@@ -323,22 +615,27 @@ TArray<FEMSSaveSlotDetails> UEMSAutosaveSubsystem::GetSaveSlotsWithDetails()
 
 bool UEMSAutosaveSubsystem::GetSaveSlotDetails(const FString& SlotName, FEMSSaveSlotDetails& Details)
 {
+	FlushPendingRollbacks();
+
 	Details = FEMSSaveSlotDetails();
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
 	const FString Slot = FSavePaths::ValidateSaveName(SlotName);
-	if (!EMS || SlotName.TrimStartAndEnd().IsEmpty() || Slot.IsEmpty() || IsSlotUnavailable(Slot) || !EMS->DoesSaveSlotExist(Slot))
+	if (!EMS || IsBackupSaveUserSelected(EMS) || SlotName.TrimStartAndEnd().IsEmpty() || Slot.IsEmpty()
+		|| EMSAutosaveSlotsPrivate::IsReservedSlot(Slot)
+		|| IsPendingRollbackSlot(EMS, Slot)
+		|| !EMS->DoesSaveSlotExist(Slot))
 	{
 		return false;
 	}
 
 	Details.SlotName = Slot;
-	Details.TimeStamp = GetSlotTime(EMS, Slot);
-	// A backup is named like the slot it backs up.
-	const FString Named = GetPrimarySlotName(Slot);
-	const FString Suffix = Named.Mid(GetSlotProfile(Named).Len());
-	const FString ManualMarker = StoredPart(TEXT("_Manual_"));
-	const FString CheckpointMarker = StoredPart(TEXT("_Checkpoint"));
-	const FString AutosaveMarker = StoredPart(TEXT("_Autosave_"));
+	const UEMSInfoSaveGame* SlotInfo = ReadSlotInfoSafe(*EMS, Slot, /*bAllowBackupFallback=*/true);
+	Details.TimeStamp = SlotInfo ? SlotInfo->SlotInfo.TimeStamp : FDateTime::MinValue();
+
+	const FString Suffix = Slot.Mid(GetSlotProfile(Slot).Len());
+	const FString ManualMarker = EMSAutosaveSlotsPrivate::StoredPart(TEXT("_Manual_"));
+	const FString CheckpointMarker = EMSAutosaveSlotsPrivate::StoredPart(TEXT("_Checkpoint"));
+	const FString AutosaveMarker = EMSAutosaveSlotsPrivate::StoredPart(TEXT("_Autosave_"));
 	if (Suffix.StartsWith(ManualMarker))
 	{
 		Details.SaveType = EEMSSaveSlotType::Manual;
@@ -347,7 +644,7 @@ bool UEMSAutosaveSubsystem::GetSaveSlotDetails(const FString& SlotName, FEMSSave
 	else if (Suffix.StartsWith(CheckpointMarker))
 	{
 		Details.SaveType = EEMSSaveSlotType::Checkpoint;
-		const FString NamedMarker = CheckpointMarker + StoredPart(TEXT("_"));
+		const FString NamedMarker = CheckpointMarker + EMSAutosaveSlotsPrivate::StoredPart(TEXT("_"));
 		Details.DisplayName = Suffix.StartsWith(NamedMarker)
 			? FText::FromString(Suffix.Mid(NamedMarker.Len()))
 			: NSLOCTEXT("EMSAutosave", "CheckpointName", "Checkpoint");
@@ -363,12 +660,7 @@ bool UEMSAutosaveSubsystem::GetSaveSlotDetails(const FString& SlotName, FEMSSave
 	const FString& File = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
 	if (EMS->DoesCustomSaveExist(Slot, File))
 	{
-		const UEMSSaveSlotMetadata* Metadata = ReadSlotMetadata(*EMS, Slot);
-		if (!Metadata && !FSavePaths::IsBackupSavePath(EMS->CustomSaveFile(File, Slot)))
-		{
-			Metadata = ReadSlotMetadata(*EMS, FSavePaths::GetBackupFileName(Slot));
-		}
-		if (Metadata)
+		if (const UEMSSaveSlotMetadata* Metadata = ReadSlotMetadata(*EMS, Slot))
 		{
 			Details.SaveType = Metadata->SaveType;
 			if (!Metadata->DisplayName.IsEmptyOrWhitespace())
@@ -379,10 +671,8 @@ bool UEMSAutosaveSubsystem::GetSaveSlotDetails(const FString& SlotName, FEMSSave
 	}
 	else
 	{
-		// An older checkpoint already has a label. Only use a record naming this slot;
-		// later autosaves carry that record but are not themselves the checkpoint.
 		const FEMSCheckpointRecord Record = GetCheckpointForSlot(Slot);
-		if (Record.IsValid() && FSavePaths::ValidateSaveName(Record.SaveSlot).Equals(Named, ESearchCase::IgnoreCase))
+		if (Record.IsValid() && FSavePaths::ValidateSaveName(Record.SaveSlot).Equals(Slot, ESearchCase::IgnoreCase))
 		{
 			Details.SaveType = EEMSSaveSlotType::Checkpoint;
 			if (!Record.DisplayName.IsEmptyOrWhitespace())
@@ -394,77 +684,34 @@ bool UEMSAutosaveSubsystem::GetSaveSlotDetails(const FString& SlotName, FEMSSave
 	return true;
 }
 
-bool UEMSAutosaveSubsystem::SaveCustomWithoutSlotInfoStamp(UEMSObject& EMS, UEMSCustomSaveGame* Save)
-{
-	if (!Save)
-	{
-		return false;
-	}
-	UEMSInfoSaveGame* Info = Save->bUseSaveSlot ? EMS.GetSlotInfoObject(Save->SlotName) : nullptr;
-	if (!Info)
-	{
-		return EMS.SaveCustom(Save);
-	}
-	// Hold EMS's redundant-write throttle so custom-only updates never bump SlotInfo's
-	// timestamp, reorder save menus/rotation, or double-rotate Slot_bak0/Slot.sav.
-	TGuardValue<double> SlotInfoThrottle(Info->LastSaveAttemptTime, DBL_MAX);
-	return EMS.SaveCustom(Save);
-}
-
-const UEMSSaveSlotMetadata* UEMSAutosaveSubsystem::ReadSlotMetadata(UEMSObject& EMS, const FString& Slot)
-{
-	const FString& File = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
-	const FString Path = EMS.CustomSaveFile(File, Slot);
-	TArray<uint8> Data;
-	// Slot metadata was introduced with EMS 1.85. All supported metadata has an integrity header.
-	if (FSaveFileIntegrity::LoadFromFile(FFileContext(0, Path), Data) != EFileValidity::FILE_VALID
-		|| !FSaveFileIntegrity::VerifyCloudFile(Path, Data))
-	{
-		return nullptr;
-	}
-
-	// GetCustomSave can return cached data even when asked not to cache the result.
-	EMS.ClearCachedCustomSave(Slot, File);
-	const UEMSSaveSlotMetadata* Metadata = Cast<UEMSSaveSlotMetadata>(
-		EMS.GetCustomSave(UEMSSaveSlotMetadata::StaticClass(), Slot, File, false));
-	return Metadata && Metadata->HasLoadedMetadata() ? Metadata : nullptr;
-}
-
 bool UEMSAutosaveSubsystem::WriteSaveSlotMetadata(
-	const FString& SlotName, const FText& DisplayName, const EEMSSaveSlotType SaveType,
-	const bool bMarkJournaledSaveComplete)
+	const FString& SlotName,
+	const FText& DisplayName,
+	const EEMSSaveSlotType SaveType,
+	const bool bPreserveExistingBackup)
 {
-	UEMSObject* EMS = UEMSObject::Get(this);
-	if (!EMS || !EMS->GetSlotInfoObject(SlotName))
+	UEMSObject* EMS = GetEMSObject();
+	const FString ValidSlot = FSavePaths::ValidateSaveName(SlotName);
+	if (!EMS || ValidSlot.IsEmpty() || EMSAutosaveSlotsPrivate::IsReservedSlot(ValidSlot)
+		|| !ReadSlotInfoSafe(*EMS, ValidSlot, /*bAllowBackupFallback=*/false))
 	{
 		return false;
 	}
-	const FString& File = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
-	EMS->ClearCachedCustomSave(SlotName, File);
-	UEMSSaveSlotMetadata* Metadata = Cast<UEMSSaveSlotMetadata>(
-		EMS->GetCustomSave(UEMSSaveSlotMetadata::StaticClass(), SlotName, FString(), false));
+
+	// Construct a fresh metadata object rather than loading the old file via GetCustomSave,
+	// so a corrupt/headerless EMSSlotMetadata.sav cannot crash before being overwritten.
+	UEMSSaveSlotMetadata* Metadata = NewObject<UEMSSaveSlotMetadata>(GetTransientPackage());
 	if (!Metadata)
 	{
 		return false;
 	}
-	const FText PreviousName = Metadata->DisplayName;
-	const EEMSSaveSlotType PreviousType = Metadata->SaveType;
-	const FString PreviousSaveId = Metadata->CompletedSaveId;
+	Metadata->SlotName = ValidSlot;
 	Metadata->DisplayName = DisplayName.IsEmptyOrWhitespace() ? FText() : DisplayName;
 	Metadata->SaveType = SaveType;
-	if (bMarkJournaledSaveComplete
-		&& !InterruptedSaveId.IsEmpty()
-		&& InterruptedSaveSlot.Equals(FSavePaths::ValidateSaveName(SlotName), ESearchCase::IgnoreCase))
+
+	EMS->ClearCachedCustomSave(ValidSlot, Metadata->SaveGameName);
+	if (!SaveCustomWithoutSlotInfoStamp(*EMS, Metadata, bPreserveExistingBackup))
 	{
-		// This write is the last one of the save. Recovery reads it as proof of completion,
-		// so a journal that could not be cleared afterwards never deletes this slot.
-		Metadata->CompletedSaveId = InterruptedSaveId;
-	}
-	if (!SaveCustomWithoutSlotInfoStamp(*EMS, Metadata))
-	{
-		Metadata->DisplayName = PreviousName;
-		Metadata->SaveType = PreviousType;
-		Metadata->CompletedSaveId = PreviousSaveId;
 		LogMessage(TEXT("The save slot's display metadata could not be written."), true);
 		return false;
 	}
@@ -473,18 +720,23 @@ bool UEMSAutosaveSubsystem::WriteSaveSlotMetadata(
 
 bool UEMSAutosaveSubsystem::SetSaveSlotDisplayName(const FString& SlotName, FText DisplayName)
 {
-	UEMSObject* EMS = UEMSObject::Get(this);
+	FlushPendingRollbacks();
+
+	UEMSObject* EMS = GetEMSObject();
 	FEMSSaveSlotDetails Details;
-	if (bIsShuttingDown || bSaveActive || ActiveSaveTask || PausedOperation != EEMSPausedOperation::None
-		|| IsCheckpointLoadInProgress() || IsSaveLoadInProgress()
-		|| !EMS || EMS->IsAsyncTaskActive(false)
-		|| !GetWorld() || !EMSAddons::HasPersistenceAuthority(GetWorld()->GetNetMode())
+	if (bIsShuttingDown
+		|| !Op.IsIdle()
+		|| HasPendingRollbackForCurrentUser()
+		|| !EMS
+		|| EMS->IsAsyncTaskActive(false)
+		|| !GetWorld()
+		|| !EMSAddons::HasPersistenceAuthority(GetWorld()->GetNetMode())
 		|| !GetSaveSlotDetails(SlotName, Details)
 		|| !CanWriteAddonSave(Details.SlotName, TEXT("Set Save Slot Display Name")))
 	{
 		return false;
 	}
-	return WriteSaveSlotMetadata(Details.SlotName, DisplayName, Details.SaveType);
+	return WriteSaveSlotMetadata(Details.SlotName, DisplayName, Details.SaveType, /*bPreserveExistingBackup=*/true);
 }
 
 void UEMSAutosaveSubsystem::AddCarriedCustomFile(const FString& FileName)
@@ -505,21 +757,39 @@ TArray<FString> UEMSAutosaveSubsystem::GetCarriedCustomFiles(const bool bInclude
 {
 	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
 	const FString& MetadataFile = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
+	const FString ValidRecordFile = FSavePaths::ValidateSaveName(RecordFile);
+	const FString ValidMetadataFile = FSavePaths::ValidateSaveName(MetadataFile);
 	TArray<FString> Files;
+	TSet<FString> SeenCanonical;
 	if (bIncludeCheckpointRecord)
 	{
 		Files.Add(RecordFile);
+		SeenCanonical.Add(ValidRecordFile.ToLower());
 	}
-	// The checkpoint record is handled above only, whatever the project lists.
-	const auto AddListed = [&Files, &RecordFile, &MetadataFile](const FString& File)
+
+	const auto AddListed = [&Files, &SeenCanonical, &ValidRecordFile, &ValidMetadataFile](const FString& File)
 	{
 		const FString Trimmed = File.TrimStartAndEnd();
-		if (!Trimmed.IsEmpty() && !Trimmed.Equals(RecordFile, ESearchCase::IgnoreCase)
-			&& !Trimmed.Equals(MetadataFile, ESearchCase::IgnoreCase))
+		if (Trimmed.IsEmpty())
 		{
-			Files.AddUnique(Trimmed);
+			return;
+		}
+		const FString ValidName = FSavePaths::ValidateSaveName(Trimmed);
+		if (ValidName.IsEmpty()
+			|| EMSAutosaveSlotsPrivate::IsReservedCustomFile(ValidName)
+			|| ValidName.Equals(ValidRecordFile, ESearchCase::IgnoreCase)
+			|| ValidName.Equals(ValidMetadataFile, ESearchCase::IgnoreCase))
+		{
+			return;
+		}
+		const FString Canonical = ValidName.ToLower();
+		if (!SeenCanonical.Contains(Canonical))
+		{
+			SeenCanonical.Add(Canonical);
+			Files.Add(ValidName);
 		}
 	};
+
 	if (const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>())
 	{
 		for (const FString& File : Settings->CarriedCustomFiles)
@@ -536,33 +806,26 @@ TArray<FString> UEMSAutosaveSubsystem::GetCarriedCustomFiles(const bool bInclude
 
 FString UEMSAutosaveSubsystem::ResolveAutosaveTarget(const FString& Profile)
 {
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
 	if (!EMS || Profile.IsEmpty())
 	{
 		return FString();
 	}
 
-	const int32 Count = GetConfiguredAutosaveSlotCount();
+	const int32 Count = EMSAutosaveSlotsPrivate::GetConfiguredAutosaveSlotCount();
 	if (Count <= 0)
 	{
-		// The profile comes from the current slot, which is lowercase after any
-		// generated save. Keep writing the caller's original profile slot. From a loaded
-		// backup of it, the save restores that backup first (RestoreOwnBackupBeforeSave).
 		return ResolveSaveSlotTarget(FSavePaths::ValidateSaveName(Profile));
 	}
 
-	// The current slot is the progress being continued. With more than one autosave
-	// slot it is never the one replaced, so a failed save can always switch back to it.
-	// A loaded backup counts as its primary slot: writing that primary would also replace
-	// the backup with the primary's older files (EMS auto backup) while it is still in use.
-	const FString CurrentSlot = GetPrimarySlotName(EMS->GetCurrentSaveGameName());
+	const FString CurrentSlot = EMS->GetCurrentSaveGameName();
 	const TArray<FString> ExistingSlots = EMS->GetSortedSaveSlots();
 	FString Oldest;
-	FString Incomplete;
 	FDateTime OldestTime = FDateTime::MaxValue();
 	for (int32 Index = 0; Index < Count; ++Index)
 	{
-		const FString Name = ResolveExistingSlot(ExistingSlots, MakeAutosaveSlotName(Profile, Index));
+		const FString Name = EMSAutosaveSlotsPrivate::ResolveExistingSlot(ExistingSlots, MakeAutosaveSlotName(Profile, Index));
+		// With 2+ rotating slots, never overwrite the currently active slot so a failure can return to it.
 		if (Count > 1 && Name.Equals(CurrentSlot, ESearchCase::IgnoreCase))
 		{
 			continue;
@@ -571,56 +834,95 @@ FString UEMSAutosaveSubsystem::ResolveAutosaveTarget(const FString& Profile)
 		{
 			return Name;
 		}
-		// A slot known to be incomplete holds no save to lose, whatever its time says: a save that
-		// was cut off or canceled may have stamped it last. Replace it before any complete save.
-		if (IsSlotUnavailable(Name))
-		{
-			if (Incomplete.IsEmpty())
-			{
-				Incomplete = Name;
-			}
-			continue;
-		}
 
-		// Ties keep the lower index, so equal timestamps still rotate predictably.
-		const FDateTime Time = GetSlotTime(EMS, Name);
+		const UEMSInfoSaveGame* Info = ReadSlotInfoSafe(*EMS, Name, /*bAllowBackupFallback=*/true);
+		const FDateTime Time = Info ? Info->SlotInfo.TimeStamp : FDateTime::MinValue();
 		if (Oldest.IsEmpty() || Time < OldestTime)
 		{
 			Oldest = Name;
 			OldestTime = Time;
 		}
 	}
-	return Incomplete.IsEmpty() ? Oldest : Incomplete;
+	return Oldest;
 }
 
-bool UEMSAutosaveSubsystem::BackUpStreamingLevelForSwitch(UEMSObject& EMS, const FString& TargetSlot,
-	const FString& SourceSlot, const bool bTargetWasUnavailable, const int32 SaveDataFlags) const
+bool UEMSAutosaveSubsystem::PreflightCarriedCustomFiles(
+	const FString& SourceSlot,
+	const FString& TargetSlot,
+	const TArray<FString>& CarriedFiles,
+	TArray<FPreparedCarriedFile>& OutFiles) const
 {
+	OutFiles.Reset();
+	UEMSObject* EMS = GetEMSObject();
+	const FString ValidSource = FSavePaths::ValidateSaveName(SourceSlot);
 	const FString ValidTarget = FSavePaths::ValidateSaveName(TargetSlot);
-	if (ValidTarget.IsEmpty()
-		|| EMS.GetCurrentSaveGameName().Equals(ValidTarget, ESearchCase::IgnoreCase)
-		|| IsReservedSlot(ValidTarget)
-		|| !UEMSPluginSettings::Get()->bAutoBackup
-		|| bTargetWasUnavailable
-		|| GetPrimarySlotName(SourceSlot).Equals(ValidTarget, ESearchCase::IgnoreCase)
-		|| !EMSFLAG::IsLevel(SaveDataFlags))
+	if (!EMS || ValidSource.IsEmpty() || ValidTarget.IsEmpty())
+	{
+		return false;
+	}
+	if (ValidSource.Equals(ValidTarget, ESearchCase::IgnoreCase))
 	{
 		return true;
 	}
-	const FString LevelPath = EMS.ActorSaveFile(ValidTarget);
-	return !FSaveFileIntegrity::DoesSaveExist(FFileContext(0, LevelPath))
-		|| BackUpSaveFileForReplacement(LevelPath);
+
+	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
+	for (const FString& File : CarriedFiles)
+	{
+		if (!EMS->DoesCustomSaveExist(ValidSource, File))
+		{
+			continue;
+		}
+		const FFileContext Source(0, EMS->CustomSaveFile(File, ValidSource));
+		TArray<uint8> Data;
+		const bool bPrimaryRead = (FSaveFileIntegrity::LoadFromFile(Source, Data) == EFileValidity::FILE_VALID);
+		bool bLoaded = bPrimaryRead && FSaveFileIntegrity::VerifyCloudFile(Source.Path, Data);
+		if (!bLoaded)
+		{
+			// Prefer a hash-valid _bak0 backup over a corrupt or unverified primary (mirrors PerformAutoBackup).
+			const FFileContext BackupSource(0, FSavePaths::GetBackupSavePath(Source.Path));
+			TArray<uint8> BackupData;
+			if (FSaveFileIntegrity::LoadFromFile(BackupSource, BackupData) == EFileValidity::FILE_VALID
+				&& FSaveFileIntegrity::VerifyCloudFile(BackupSource.Path, BackupData))
+			{
+				Data = MoveTemp(BackupData);
+				bLoaded = true;
+			}
+			else if (!File.Equals(RecordFile, ESearchCase::IgnoreCase)
+				&& bPrimaryRead
+				&& EMSAutosaveSlotsPrivate::IsLegacyArchive(Source.Path, Data))
+			{
+				bLoaded = true;
+			}
+		}
+		if (!bLoaded)
+		{
+			if (File.Equals(RecordFile, ESearchCase::IgnoreCase))
+			{
+				// A corrupt internal checkpoint record with no valid backup is already treated as
+				// absent by GetCurrentCheckpoint; drop it instead of locking out future saves.
+				LogMessage(FString::Printf(
+					TEXT("Ignoring unreadable checkpoint record in %s while preparing save to %s."),
+					*ValidSource,
+					*ValidTarget), true);
+				continue;
+			}
+			LogMessage(FString::Printf(
+				TEXT("The save was not started because carried custom file %s in %s could not be read."),
+				*File,
+				*ValidSource), true);
+			return false;
+		}
+		OutFiles.Add({ File, MoveTemp(Data) });
+	}
+	return true;
 }
 
-bool UEMSAutosaveSubsystem::SwitchToSaveSlot(const FString& TargetSlot, const EEMSSlotSwitch Switch,
-	bool* bOutRemovedLevelData, const bool bBackUpLevel)
+bool UEMSAutosaveSubsystem::SwitchSlotForSave(
+	const FString& TargetSlot,
+	const bool bRemoveStaleStreamingLevel,
+	const bool bBackupStaleLevel)
 {
-	if (bOutRemovedLevelData)
-	{
-		*bOutRemovedLevelData = false;
-	}
-
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
 	const FString ValidTarget = FSavePaths::ValidateSaveName(TargetSlot);
 	if (!EMS || ValidTarget.IsEmpty())
 	{
@@ -631,187 +933,458 @@ bool UEMSAutosaveSubsystem::SwitchToSaveSlot(const FString& TargetSlot, const EE
 		return true;
 	}
 
-	// A save continues the session into its target. A read-only backup never is one, and the
-	// Level data removal below would delete the backup's own files.
-	if (Switch == EEMSSlotSwitch::ContinueSession && IsReservedSlot(ValidTarget))
-	{
-		LogMessage(FString::Printf(TEXT("Save refused: EMS reserves the slot name %s, for example for a read-only backup."), *ValidTarget), true);
-		return false;
-	}
-
 	const bool bStreamingSession = EMS->AutoSaveLoadWorldPartition() || EMS->AutoSaveLoadStreamingLevels();
-	const bool bWorldPartitionRestoring = EMS->AlwaysAutoLoadWorldPartition();
-	const FFileContext LevelFile(0, EMS->ActorSaveFile(ValidTarget));
-
-	/*
-	EMS keeps restoring streamed cells and sub-levels from its streaming cache only when the new slot
-	has no Level data. Otherwise memory restoration stops until that slot's Level file is loaded or
-	saved: World Partition reloads the whole level from the file when the next cell streams in, which
-	brings the replaced save's older actor state back into the running world, and streamed sub-levels
-	come back unrestored. The save rewrites the Level file completely from session memory (EMS never
-	merges the old file), so the stale one of the slot being replaced holds nothing the save needs.
-	Removing it first lets the running session continue into the new slot.
-	This applies to saves without Level data too. Keeping the file would make streamed cells reload
-	that older Level data into the running world. The slot's Player data is replaced anyway, so its
-	old Level data no longer matches it; the game's next Level save writes the file again.
-	*/
-	if (Switch == EEMSSlotSwitch::ContinueSession && bStreamingSession)
+	if (bRemoveStaleStreamingLevel && bStreamingSession)
 	{
-		const bool bHadLevelData = FSaveFileIntegrity::DoesSaveExist(LevelFile);
-		if (bHadLevelData)
-		{
-			// EMS's replacement write sees no old Level file after this switch.
-			// Keep the primary intact if backing up its Level data fails.
-			if (bBackUpLevel && !BackUpStreamingLevelForSwitch(*EMS, ValidTarget, EMS->GetCurrentSaveGameName(),
-				IsSlotUnavailable(ValidTarget), GetDefault<UEMSAutosaveSettings>()->SaveDataFlags))
-			{
-				LogMessage(FString::Printf(TEXT("Save refused: the Level data of %s could not be backed up."), *ValidTarget), true);
-				return false;
-			}
-			SetSlotUnavailable(ValidTarget, true);
-		}
-		EMS->DeleteDataFromSlot(ValidTarget, EDeleteSlotType::Level);
+		// EMS keeps restoring streamed cells/sublevels from session memory only when the target
+		// slot has no stale Level file on disk. Back up the old Level file before removing it when
+		// the new save will write Level data.
+		const FFileContext LevelFile(0, EMS->ActorSaveFile(ValidTarget));
 		if (FSaveFileIntegrity::DoesSaveExist(LevelFile))
 		{
-			LogMessage(FString::Printf(TEXT("Save refused: the old Level data of %s could not be removed; switching would stop streaming restoration."), *ValidTarget), true);
-			return false;
-		}
-		// Removing Level data invalidates the old snapshot. The caller deletes its slot
-		// if the save does not start. Nothing was removed when there was no Level file.
-		if (bOutRemovedLevelData)
-		{
-			*bOutRemovedLevelData = bHadLevelData && EMS->DoesSaveSlotExist(ValidTarget);
+			if (bBackupStaleLevel)
+			{
+				BackupFileIfEnabled(LevelFile.Path);
+			}
+			EMS->DeleteDataFromSlot(ValidTarget, EDeleteSlotType::Level);
+			if (FSaveFileIntegrity::DoesSaveExist(LevelFile))
+			{
+				LogMessage(FString::Printf(
+					TEXT("Save refused: could not clear stale Level data in %s before switching."),
+					*ValidTarget), true);
+				return false;
+			}
 		}
 	}
 
 	EMS->SetCurrentSaveGameName(ValidTarget);
-	const bool bSwitched = EMS->GetCurrentSaveGameName().Equals(ValidTarget, ESearchCase::IgnoreCase);
+	return EMS->GetCurrentSaveGameName().Equals(ValidTarget, ESearchCase::IgnoreCase);
+}
 
-	if (bSwitched && bStreamingSession && Switch != EEMSSlotSwitch::LeaveWorld)
+bool UEMSAutosaveSubsystem::PrepareSaveTarget(
+	const FString& PreviousSlot,
+	const FString& TargetSlot,
+	const FString& SaveUser,
+	const bool bIncludeCheckpointRecord,
+	const int32 SaveDataFlags,
+	FString& OutSaveSlot,
+	TArray<FSaveFileSnapshot>& OutTargetFiles)
+{
+	OutSaveSlot.Reset();
+	OutTargetFiles.Reset();
+	UEMSObject* EMS = GetEMSObject();
+	const FString ValidTarget = FSavePaths::ValidateSaveName(TargetSlot);
+	const FString ValidPrevious = FSavePaths::ValidateSaveName(PreviousSlot);
+	if (!EMS || !CanWriteAddonSave(ValidTarget, TEXT("The save")))
 	{
-		// World Partition reports whether memory restoration survived. Level streaming does not
-		// expose it; there the switch keeps it exactly when the slot had no Level data.
-		if (EMS->AutoSaveLoadWorldPartition())
+		return false;
+	}
+
+	const TArray<FString> CarriedFiles = GetCarriedCustomFiles(bIncludeCheckpointRecord);
+	TArray<FPreparedCarriedFile> PreloadedFiles;
+	if (!PreflightCarriedCustomFiles(ValidPrevious, ValidTarget, CarriedFiles, PreloadedFiles))
+	{
+		return false;
+	}
+
+	const bool bSlotSwitch = !ValidPrevious.Equals(ValidTarget, ESearchCase::IgnoreCase);
+	if (EMS->DoesSaveSlotExist(ValidTarget)
+		&& !CaptureOverwriteFiles(*EMS, ValidTarget, bSlotSwitch, SaveDataFlags, CarriedFiles, OutTargetFiles))
+	{
+		LogMessage(FString::Printf(TEXT("The save was not started because the existing slot %s could not be preserved."), *ValidTarget), true);
+		return false;
+	}
+
+	const FFileContext SlotInfo(0, EMS->SlotInfoSaveFile(ValidTarget));
+	if (!EMSAutosaveSlotsPrivate::CanOpenArchive(SlotInfo.Path))
+	{
+		// EMS reads Slot.sav before stamping an overwrite. Remove the unreadable primary
+		// only after capturing its bytes so it can be restored if the save fails.
+		if (!FSaveFileIntegrity::DeleteSaveFile(SlotInfo))
 		{
-			if (bWorldPartitionRestoring && !EMS->AlwaysAutoLoadWorldPartition())
+			LogMessage(FString::Printf(TEXT("The save was not started because damaged slot info in %s could not be replaced."), *ValidTarget), true);
+			return false;
+		}
+		EMS->ClearCachedSaveSlot(ValidTarget);
+	}
+
+	if (bSlotSwitch)
+	{
+		const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
+		bool bDropCheckpointRecord = false;
+		if (bIncludeCheckpointRecord && EMS->DoesCustomSaveExist(ValidPrevious, RecordFile))
+		{
+			bool bUsedBackup = false;
+			const FEMSCheckpointRecord SourceRecord = GetCheckpointForSlot(ValidPrevious, &bUsedBackup);
+			const FString RecordSlot = SourceRecord.IsValid() ? FSavePaths::ValidateSaveName(SourceRecord.SaveSlot) : FString();
+			// Never carry an invalid record, a record for a reserved slot or the slot being overwritten,
+			// or a backup record from its own checkpoint slot (which GetCurrentCheckpoint already rejects).
+			bDropCheckpointRecord = !SourceRecord.IsValid()
+				|| EMSAutosaveSlotsPrivate::IsReservedSlot(RecordSlot)
+				|| RecordSlot.Equals(ValidTarget, ESearchCase::IgnoreCase)
+				|| (bUsedBackup && RecordSlot.Equals(ValidPrevious, ESearchCase::IgnoreCase));
+		}
+
+		// Switch slots first so any stale streaming Level refusal happens before mutating carried files.
+		if (!SwitchSlotForSave(ValidTarget, /*bRemoveStaleStreamingLevel=*/true, EMSFLAG::IsLevel(SaveDataFlags)))
+		{
+			if (!OutTargetFiles.IsEmpty())
 			{
-				LogMessage(FString::Printf(
-					TEXT("Switching to %s stopped EMS from restoring World Partition cells from memory. The next streamed cell reloads the level from that slot's saved data."),
-					*ValidTarget), true);
+				RollbackFailedSave(ValidPrevious, ValidTarget, SaveUser, MoveTemp(OutTargetFiles));
+			}
+			LogMessage(FString::Printf(
+				TEXT("The save was not started because EMS did not switch to %s."),
+				*ValidTarget), true);
+			return false;
+		}
+
+		for (const FString& File : CarriedFiles)
+		{
+			const bool bDropped = bDropCheckpointRecord && File.Equals(RecordFile, ESearchCase::IgnoreCase);
+			const FPreparedCarriedFile* Loaded = !bDropped
+				? PreloadedFiles.FindByPredicate([&File](const FPreparedCarriedFile& Entry)
+					{
+						return Entry.FileName.Equals(File, ESearchCase::IgnoreCase);
+					})
+				: nullptr;
+
+			if (Loaded)
+			{
+				EMS->ClearCachedCustomSave(ValidTarget, File);
+				const FFileContext TargetContext(0, EMS->CustomSaveFile(File, ValidTarget));
+				BackupFileIfEnabled(TargetContext.Path);
+				if (!FSaveFileIntegrity::SaveToFile(TargetContext, Loaded->Data))
+				{
+					RollbackFailedSave(ValidPrevious, ValidTarget, SaveUser, MoveTemp(OutTargetFiles));
+					LogMessage(FString::Printf(
+						TEXT("The save was not started: could not copy carried file %s into %s."),
+						*File,
+						*ValidTarget), true);
+					return false;
+				}
+			}
+			else if (EMS->DoesCustomSaveExist(ValidTarget, File))
+			{
+				BackupFileIfEnabled(EMS->CustomSaveFile(File, ValidTarget));
+				if (!DeleteCustomSaveFile(*EMS, ValidTarget, File))
+				{
+					RollbackFailedSave(ValidPrevious, ValidTarget, SaveUser, MoveTemp(OutTargetFiles));
+					LogMessage(FString::Printf(
+						TEXT("The save was not started: could not clear outdated carried file %s in %s."),
+						*File,
+						*ValidTarget), true);
+					return false;
+				}
 			}
 		}
-		else if (Switch == EEMSSlotSwitch::Return && FSaveFileIntegrity::DoesSaveExist(LevelFile))
+	}
+
+	OutSaveSlot = EMS->GetCurrentSaveGameName();
+	return true;
+}
+
+bool UEMSAutosaveSubsystem::CaptureOverwriteFiles(
+	UEMSObject& EMS,
+	const FString& TargetSlot,
+	const bool bSlotSwitch,
+	const int32 SaveDataFlags,
+	const TArray<FString>& CarriedFiles,
+	TArray<FSaveFileSnapshot>& OutFiles) const
+{
+	ISaveGameSystem* SaveSystem = IPlatformFeaturesModule::Get().GetSaveGameSystem();
+	if (!SaveSystem)
+	{
+		return false;
+	}
+	const bool bAutoBackup = UEMSPluginSettings::Get()->bAutoBackup;
+	const auto Capture = [&OutFiles, SaveSystem, bAutoBackup](const FString& Path, const FString& CustomFile = FString())
+	{
+		auto Read = [&OutFiles, SaveSystem, &CustomFile](const FString& FilePath)
 		{
-			LogMessage(FString::Printf(
-				TEXT("Switching to %s stops EMS from restoring streamed levels from memory until that slot is loaded or saved again."),
-				*ValidTarget), true);
+			FSaveFileSnapshot Snapshot;
+			Snapshot.Path = FilePath;
+			Snapshot.CustomFile = CustomFile;
+			if (!SaveSystem->DoesSaveGameExist(*FilePath, 0))
+			{
+				Snapshot.bExisted = false;
+				OutFiles.Add(MoveTemp(Snapshot));
+				return true;
+			}
+			// Read raw bytes via ISaveGameSystem so 0-byte or zero-leading corrupt files can still
+			// be snapshotted and overwritten instead of failing FSaveFileIntegrity::IsZeroData forever.
+			if (!SaveSystem->LoadGame(false, *FilePath, 0, Snapshot.Data))
+			{
+				return false;
+			}
+			Snapshot.bExisted = true;
+			OutFiles.Add(MoveTemp(Snapshot));
+			return true;
+		};
+		return Read(Path) && (!bAutoBackup || Read(FSavePaths::GetBackupSavePath(Path)));
+	};
+
+	// Only snapshot files the addon or its EMS task can change. Backups may be rotated by either.
+	if (!Capture(EMS.SlotInfoSaveFile(TargetSlot))
+		|| (EMSFLAG::IsPlayer(SaveDataFlags) && !Capture(EMS.PlayerSaveFile(TargetSlot)))
+		|| ((EMSFLAG::IsLevel(SaveDataFlags)
+				|| (bSlotSwitch && (EMS.AutoSaveLoadWorldPartition() || EMS.AutoSaveLoadStreamingLevels())))
+			&& !Capture(EMS.ActorSaveFile(TargetSlot))))
+	{
+		return false;
+	}
+
+	TArray<FString> CustomFiles = bSlotSwitch ? CarriedFiles : TArray<FString>();
+	CustomFiles.AddUnique(GetDefault<UEMSCheckpointSaveGame>()->SaveGameName);
+	CustomFiles.AddUnique(GetDefault<UEMSSaveSlotMetadata>()->SaveGameName);
+	for (const FString& File : CustomFiles)
+	{
+		if (!Capture(EMS.CustomSaveFile(File, TargetSlot), File))
+		{
+			return false;
 		}
 	}
-
-	return bSwitched;
+	return true;
 }
 
-bool UEMSAutosaveSubsystem::ReturnFromAbandonedSave(const FString& PreviousSlot, const FString& AbandonedSlot, const bool bRemovedLevelData)
+bool UEMSAutosaveSubsystem::RestoreOverwriteFiles(UEMSObject& EMS, FPendingSaveRollback& Rollback)
 {
-	return bRemovedLevelData
-		? ReturnAndDiscardFailedSave(PreviousSlot, AbandonedSlot)
-		: ReturnToPreviousSlot(PreviousSlot, AbandonedSlot);
+	ISaveGameSystem* SaveSystem = IPlatformFeaturesModule::Get().GetSaveGameSystem();
+	const bool bMatchesCurrentUser = EMS.GetCurrentSaveUserName().Equals(Rollback.SaveUser, ESearchCase::IgnoreCase);
+	const FString BackupSlot = FSavePaths::GetBackupFileName(Rollback.FailedSlot);
+	if (bMatchesCurrentUser)
+	{
+		// Drop slot info cached during the failed save, including its write timestamp.
+		EMS.ClearCachedSaveSlot(Rollback.FailedSlot);
+		EMS.ClearCachedSaveSlot(BackupSlot);
+	}
+
+	Rollback.FilesToRestore.RemoveAllSwap([&EMS, &Rollback, &BackupSlot, SaveSystem, bMatchesCurrentUser](const FSaveFileSnapshot& File)
+	{
+		if (bMatchesCurrentUser && !File.CustomFile.IsEmpty())
+		{
+			EMS.ClearCachedCustomSave(Rollback.FailedSlot, File.CustomFile);
+			EMS.ClearCachedCustomSave(BackupSlot, File.CustomFile);
+		}
+		const FFileContext Context(0, File.Path);
+		if (!File.bExisted)
+		{
+			return !FSaveFileIntegrity::DoesSaveExist(Context) || FSaveFileIntegrity::DeleteSaveFile(Context);
+		}
+
+		// Avoid replacing files that the failed save never touched, including files still locked by the OS.
+		if (SaveSystem && SaveSystem->DoesSaveGameExist(*File.Path, 0))
+		{
+			TArray<uint8> CurrentData;
+			if (SaveSystem->LoadGame(false, *File.Path, 0, CurrentData) && CurrentData == File.Data)
+			{
+				return true;
+			}
+		}
+
+		if (EMSAutosaveSlotsPrivate::HasMinimalArchiveHeader(File.Data))
+		{
+			return FSaveFileIntegrity::SaveToFile(Context, File.Data);
+		}
+		return SaveSystem && SaveSystem->SaveGame(false, *File.Path, 0, File.Data);
+	});
+	return Rollback.FilesToRestore.IsEmpty();
 }
 
-bool UEMSAutosaveSubsystem::ReturnToPreviousSlot(const FString& PreviousSlot, const FString& FailedSlot, const EEMSSlotSwitch Switch)
+void UEMSAutosaveSubsystem::QueuePendingRollback(
+	const FString& PreviousSlot,
+	const FString& FailedSlot,
+	const FString& SaveUser,
+	const bool bDeleteFailedSlot,
+	TArray<FSaveFileSnapshot> FilesToRestore)
 {
+	const FString ValidFailed = FSavePaths::ValidateSaveName(FailedSlot);
+	if (ValidFailed.IsEmpty())
+	{
+		return;
+	}
+	// A user cannot start another addon operation until their pending rollback has been flushed.
+	PendingRollbacks.Add({ PreviousSlot, ValidFailed, SaveUser, bDeleteFailedSlot, MoveTemp(FilesToRestore) });
+}
+
+void UEMSAutosaveSubsystem::ClearPendingRollbackFor(const FString& SaveUser, const FString& SlotName)
+{
+	const FString ValidSlot = FSavePaths::ValidateSaveName(SlotName);
+	if (ValidSlot.IsEmpty() || PendingRollbacks.IsEmpty())
+	{
+		return;
+	}
+	PendingRollbacks.RemoveAllSwap([&SaveUser, &ValidSlot](const FPendingSaveRollback& Entry)
+	{
+		return Entry.SaveUser.Equals(SaveUser, ESearchCase::IgnoreCase)
+			&& Entry.FailedSlot.Equals(ValidSlot, ESearchCase::IgnoreCase);
+	});
+}
+
+bool UEMSAutosaveSubsystem::HasPendingRollbackForCurrentUser() const
+{
+	if (PendingRollbacks.IsEmpty())
+	{
+		return false;
+	}
+	const UEMSObject* EMS = GetEMSObject();
+	if (!EMS)
+	{
+		return false;
+	}
+	const FString CurrentUser = EMS->GetCurrentSaveUserName();
+	return PendingRollbacks.ContainsByPredicate([&CurrentUser](const FPendingSaveRollback& Entry)
+	{
+		return Entry.SaveUser.Equals(CurrentUser, ESearchCase::IgnoreCase);
+	});
+}
+
+bool UEMSAutosaveSubsystem::IsPendingRollbackSlot(const UEMSObject* EMS, const FString& SlotName) const
+{
+	if (PendingRollbacks.IsEmpty() || !EMS)
+	{
+		return false;
+	}
+	const FString ValidSlot = FSavePaths::ValidateSaveName(SlotName);
+	if (ValidSlot.IsEmpty())
+	{
+		return false;
+	}
+	const FString CurrentUser = EMS->GetCurrentSaveUserName();
+	return PendingRollbacks.ContainsByPredicate([&CurrentUser, &ValidSlot](const FPendingSaveRollback& Entry)
+	{
+		return (Entry.bDeleteFailedSlot || !Entry.FilesToRestore.IsEmpty())
+			&& Entry.SaveUser.Equals(CurrentUser, ESearchCase::IgnoreCase)
+			&& Entry.FailedSlot.Equals(ValidSlot, ESearchCase::IgnoreCase);
+	});
+}
+
+bool UEMSAutosaveSubsystem::FlushPendingRollbacks(const bool bIgnoreRetryBackoff)
+{
+	if (PendingRollbacks.IsEmpty())
+	{
+		return true;
+	}
+
 	UEMSObject* EMS = GetEMSObject();
-	// A start callback can switch EMS users before the task is activated. Never roll
-	// back a same-named slot belonging to that other user.
-	if (EMS && bSaveActive && !EMS->GetCurrentSaveUserName().Equals(ActiveSaveUser, ESearchCase::IgnoreCase))
+	if (!EMS || EMS->IsAsyncTaskActive(false))
 	{
-		return true;
-	}
-	if (!EMS
-		|| PreviousSlot.IsEmpty()
-		|| !EMS->GetCurrentSaveGameName().Equals(FailedSlot, ESearchCase::IgnoreCase)
-		|| PreviousSlot.Equals(FailedSlot, ESearchCase::IgnoreCase))
-	{
-		return true;
-	}
-
-	if (!SwitchToSaveSlot(PreviousSlot, Switch))
-	{
-		LogMessage(FString::Printf(TEXT("The save of %s failed and EMS did not switch back to %s."), *FailedSlot, *PreviousSlot), true);
 		return false;
 	}
-	return true;
+
+	const FString CurrentUser = EMS->GetCurrentSaveUserName();
+	const double Now = FPlatformTime::Seconds();
+	for (int32 Index = PendingRollbacks.Num() - 1; Index >= 0; --Index)
+	{
+		FPendingSaveRollback& Rollback = PendingRollbacks[Index];
+		if (!bIgnoreRetryBackoff && Now < Rollback.RetryAfterSeconds)
+		{
+			continue;
+		}
+		if (!Rollback.SaveUser.Equals(CurrentUser, ESearchCase::IgnoreCase))
+		{
+			// Restore or delete another user's failed save immediately without changing CurrentSaveUserName
+			// in config (snapshot paths are already user-qualified; Save Users are desktop-only in EMS).
+			if (!Rollback.FilesToRestore.IsEmpty() && !RestoreOverwriteFiles(*EMS, Rollback))
+			{
+				Rollback.RetryAfterSeconds = Now + 1.0;
+				LogMessage(FString::Printf(TEXT("Rollback of %s could not restore every overwritten file. Retrying."),
+					*Rollback.FailedSlot), true);
+				continue;
+			}
+			if (Rollback.bDeleteFailedSlot && !FSettingHelpers::IsConsoleFileSystem()
+				&& !EMSAutosaveSlotsPrivate::IsReservedSlot(Rollback.FailedSlot))
+			{
+				const FString UserBaseDir = Rollback.SaveUser.IsEmpty()
+					? (FPaths::ProjectSavedDir() + EMS::SaveGamesFolder)
+					: (FPaths::ProjectSavedDir() + EMS::SaveGamesFolder + EMS::UserDir + EMS::Slash
+						+ FSavePaths::ValidateSaveName(Rollback.SaveUser) + EMS::Slash);
+				const FString SlotDir = FPaths::Combine(UserBaseDir, Rollback.FailedSlot);
+				if (IFileManager::Get().DirectoryExists(*SlotDir))
+				{
+					FSavePaths::DeleteSaveDirectory(UserBaseDir, Rollback.FailedSlot, TEXT("Save Slot"));
+				}
+				if (IFileManager::Get().DirectoryExists(*SlotDir))
+				{
+					Rollback.RetryAfterSeconds = Now + 1.0;
+					continue;
+				}
+				Rollback.bDeleteFailedSlot = false;
+			}
+			if (Rollback.FilesToRestore.IsEmpty() && !Rollback.bDeleteFailedSlot
+				&& (bIsShuttingDown || Rollback.PreviousSlot.Equals(Rollback.FailedSlot, ESearchCase::IgnoreCase)))
+			{
+				PendingRollbacks.RemoveAtSwap(Index);
+			}
+			continue;
+		}
+
+		if (!Rollback.PreviousSlot.Equals(Rollback.FailedSlot, ESearchCase::IgnoreCase)
+			&& IsCurrentSaveContext(EMS, Rollback.FailedSlot, Rollback.SaveUser))
+		{
+			EMS->SetCurrentSaveGameName(Rollback.PreviousSlot);
+			if (!EMS->GetCurrentSaveGameName().Equals(Rollback.PreviousSlot, ESearchCase::IgnoreCase))
+			{
+				Rollback.RetryAfterSeconds = Now + 1.0;
+				LogMessage(FString::Printf(TEXT("Rollback of %s could not switch EMS back to %s."),
+					*Rollback.FailedSlot, *Rollback.PreviousSlot), true);
+				continue;
+			}
+		}
+
+		if (!Rollback.FilesToRestore.IsEmpty() && !RestoreOverwriteFiles(*EMS, Rollback))
+		{
+			Rollback.RetryAfterSeconds = Now + 1.0;
+			LogMessage(FString::Printf(TEXT("Rollback of %s could not restore every overwritten file. Retrying."),
+				*Rollback.FailedSlot), true);
+			continue;
+		}
+
+		if (Rollback.bDeleteFailedSlot)
+		{
+			DeleteSaveSlotData(*EMS, Rollback.FailedSlot);
+			bool bHasLeftoverFiles = EMS->DoesSaveSlotExist(Rollback.FailedSlot)
+				|| FSaveFileIntegrity::DoesSaveExist(FFileContext(0, EMS->PlayerSaveFile(Rollback.FailedSlot)))
+				|| FSaveFileIntegrity::DoesSaveExist(FFileContext(0, EMS->ActorSaveFile(Rollback.FailedSlot)))
+				|| EMS->DoesCustomSaveExist(Rollback.FailedSlot, GetDefault<UEMSSaveSlotMetadata>()->SaveGameName);
+			if (!bHasLeftoverFiles)
+			{
+				for (const FString& File : GetCarriedCustomFiles(true))
+				{
+					if (EMS->DoesCustomSaveExist(Rollback.FailedSlot, File))
+					{
+						bHasLeftoverFiles = true;
+						break;
+					}
+				}
+			}
+			if (bHasLeftoverFiles)
+			{
+				// Keep an incomplete slot out of Continue while a file lock delays cleanup.
+				Rollback.RetryAfterSeconds = Now + 1.0;
+				continue;
+			}
+		}
+		PendingRollbacks.RemoveAtSwap(Index);
+	}
+
+	return !HasPendingRollbackForCurrentUser();
 }
 
-bool UEMSAutosaveSubsystem::ReturnAndDiscardFailedSave(const FString& PreviousSlot, const FString& FailedSlot,
-	const EEMSSlotSwitch Switch)
+void UEMSAutosaveSubsystem::RollbackFailedSave(
+	const FString& PreviousSlot,
+	const FString& FailedSlot,
+	const FString& SaveUser,
+	TArray<FSaveFileSnapshot> TargetFilesBeforeSave)
 {
-	const UEMSObject* CurrentEMS = UEMSObject::Get(this);
-	if (!CurrentEMS || (bSaveActive && !CurrentEMS->GetCurrentSaveUserName().Equals(ActiveSaveUser, ESearchCase::IgnoreCase)))
-	{
-		return true;
-	}
-	// Failure callbacks can run before the active state is reset; they must already see the exclusion.
-	// A stale start that a callback replaced with other work must not end that work's own target.
-	if (FailedSlot.Equals(ActiveSaveSlot, ESearchCase::IgnoreCase))
-	{
-		bSaveTargetInFlight = false;
-	}
-	SetSlotUnavailable(FailedSlot, true);
-	if (!ReturnToPreviousSlot(PreviousSlot, FailedSlot, Switch))
-	{
-		// Still on the failed slot; the journal lets the next start recover it.
-		return false;
-	}
-
-	// EMS writes the slot info before any actor data, so a failed save leaves a slot
-	// that Get Save Slots lists and Load Save accepts. An overwritten slot holds a mix
-	// of its old save and the failed one. Neither may be offered to the player.
-	// Only a slot the game has actually left is deleted: rewriting the current slot
-	// in place has nothing earlier to fall back on.
-	UEMSObject* EMS = UEMSObject::Get(this);
-	const FString Failed = FSavePaths::ValidateSaveName(FailedSlot);
-	if (!EMS
-		|| Failed.IsEmpty()
-		|| Failed.Equals(FSavePaths::ValidateSaveName(PreviousSlot), ESearchCase::IgnoreCase)
-		|| EMS->GetCurrentSaveGameName().Equals(Failed, ESearchCase::IgnoreCase)
-		|| !DoesSaveSlotRemain(Failed))
-	{
-		return true;
-	}
-
-	// EMS refuses the delete while one of its tasks is running.
-	DeleteSaveSlotData(*EMS, Failed);
-	if (DoesSaveSlotRemain(Failed))
-	{
-		LogMessage(FString::Printf(TEXT("The save of %s failed and its incomplete data could not be deleted. Do not load it."), *Failed), true);
-	}
-	else
-	{
-		SetSlotUnavailable(Failed, false);
-		LogMessage(FString::Printf(TEXT("The save of %s failed; its incomplete data was deleted."), *Failed), true);
-	}
-	return true;
-}
-
-bool UEMSAutosaveSubsystem::HasWrittenActiveSlotInfo() const
-{
-	UEMSObject* EMS = UEMSObject::Get(this);
-	const UEMSInfoSaveGame* Info = EMS ? EMS->GetSlotInfoObject(ActiveSaveSlot) : nullptr;
-	// EMS does not propagate this write's result to the actor-save task. It updates this
-	// clock only after a successful write and restores the old info on failure.
-	if (!Info || Info->LastSaveAttemptTime < ActiveSlotInfoWriteStartSeconds)
-	{
-		LogMessage(TEXT("The actor save finished, but EMS did not write its slot info. The save is incomplete."), true);
-		return false;
-	}
-	return true;
+	const bool bDeleteFailedSlot = TargetFilesBeforeSave.IsEmpty();
+	QueuePendingRollback(PreviousSlot, FailedSlot, SaveUser, bDeleteFailedSlot, MoveTemp(TargetFilesBeforeSave));
+	FlushPendingRollbacks();
 }
 
 void UEMSAutosaveSubsystem::DeleteSaveSlotData(UEMSObject& EMS, const FString& SlotName) const
 {
 	const FString ValidSlot = FSavePaths::ValidateSaveName(SlotName);
-	if (EMS.IsAsyncTaskActive(false) || !FSavePaths::IsSlotNameAllowed(ValidSlot))
+	if (EMS.IsAsyncTaskActive(false) || ValidSlot.IsEmpty() || EMSAutosaveSlotsPrivate::IsReservedSlot(ValidSlot))
 	{
 		return;
 	}
@@ -822,9 +1395,7 @@ void UEMSAutosaveSubsystem::DeleteSaveSlotData(UEMSObject& EMS, const FString& S
 		return;
 	}
 
-	// On console file systems, EMS cannot enumerate slot directories and DeleteAllSaveDataForSlot
-	// only removes cached custom saves. Delete uncached addon metadata, checkpoint records, and
-	// carried custom files explicitly so discarded slots do not leave orphaned files behind.
+	// Console file systems cannot enumerate slot directories; explicitly delete uncached addon files.
 	const FString& MetadataFile = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
 	if (EMS.DoesCustomSaveExist(ValidSlot, MetadataFile))
 	{
@@ -839,594 +1410,117 @@ void UEMSAutosaveSubsystem::DeleteSaveSlotData(UEMSObject& EMS, const FString& S
 	}
 }
 
-bool UEMSAutosaveSubsystem::DoesSaveSlotRemain(const FString& SlotName) const
+bool UEMSAutosaveSubsystem::HasWrittenSlotInfo(const FString& SlotName, const double WriteStartSeconds) const
 {
-	const UEMSObject* EMS = UEMSObject::Get(this);
-	if (!EMS)
+	UEMSObject* EMS = GetEMSObject();
+	const UEMSInfoSaveGame* Info = EMS ? ReadSlotInfoSafe(*EMS, SlotName, /*bAllowBackupFallback=*/false) : nullptr;
+	if (!Info || Info->LastSaveAttemptTime < WriteStartSeconds)
 	{
+		LogMessage(TEXT("The actor save finished, but EMS did not write its slot info. The save is incomplete."), true);
 		return false;
 	}
-	// Desktop EMS also lists directories whose Slot Info was removed but whose
-	// remaining custom files could not be deleted. Slot Info alone cannot prove cleanup.
-	if (EMS->DoesSaveSlotExist(SlotName)
-		|| EMS->GetSortedSaveSlots().ContainsByPredicate([&SlotName](const FString& Slot)
-		{
-			return Slot.Equals(SlotName, ESearchCase::IgnoreCase);
-		}))
-	{
-		return true;
-	}
-	if (!FSettingHelpers::IsConsoleFileSystem())
-	{
-		return false;
-	}
-
-	// Console EMS lists only slots that have a Slot Info file; check remaining slot and
-	// uncached addon/carried custom files directly so partial console slots are still detected.
-	if (FSaveFileIntegrity::DoesSaveExist(FFileContext(0, EMS->PlayerSaveFile(SlotName)))
-		|| FSaveFileIntegrity::DoesSaveExist(FFileContext(0, EMS->ActorSaveFile(SlotName))))
-	{
-		return true;
-	}
-	const FString& MetadataFile = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
-	if (EMS->DoesCustomSaveExist(SlotName, MetadataFile))
-	{
-		return true;
-	}
-	for (const FString& File : GetCarriedCustomFiles(true))
-	{
-		if (EMS->DoesCustomSaveExist(SlotName, File))
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
-bool UEMSAutosaveSubsystem::IsSlotUnavailable(const FString& SlotName) const
-{
-	const UEMSObject* EMS = UEMSObject::Get(this);
-	const FString Slot = FSavePaths::ValidateSaveName(SlotName);
-	// The exclusion is persisted before a save prepares its target, to cover that save ending
-	// badly. While the save still runs, its target is the current progress: hiding it would
-	// drop the only slot of a single-slot profile from menus and report no current checkpoint
-	// for the length of every save. Each way a save ends without completing leaves the
-	// exclusion in place, and it applies again as soon as the save has failed or ended.
-	if (EMS && bSaveTargetInFlight && !ActiveSaveSlot.IsEmpty()
-		&& Slot.Equals(FSavePaths::ValidateSaveName(ActiveSaveSlot), ESearchCase::IgnoreCase)
-		&& EMS->GetCurrentSaveUserName().Equals(ActiveSaveUser, ESearchCase::IgnoreCase))
-	{
-		return false;
-	}
-	return EMS && UnavailableSlots.ContainsByPredicate([&](const FEMSUnavailableSaveSlot& Entry)
-	{
-		return Entry.User.Equals(EMS->GetCurrentSaveUserName(), ESearchCase::IgnoreCase)
-			&& Entry.Slot.Equals(Slot, ESearchCase::IgnoreCase);
-	});
-}
-
-void UEMSAutosaveSubsystem::SetSlotUnavailable(const FString& SlotName, const bool bUnavailable)
-{
-	if (const UEMSObject* EMS = UEMSObject::Get(this))
-	{
-		SetSlotUnavailableForUser(EMS->GetCurrentSaveUserName(), SlotName, bUnavailable);
-	}
-}
-
-void UEMSAutosaveSubsystem::SetSlotUnavailableForUser(const FString& UserName, const FString& SlotName, const bool bUnavailable)
-{
-	if (SlotName.IsEmpty())
-	{
-		return;
-	}
-	const FString Slot = FSavePaths::ValidateSaveName(SlotName).ToLower();
-	const FString User = UserName.ToLower();
-	const auto Matches = [&](const FEMSUnavailableSaveSlot& Entry)
-	{
-		return Entry.User.Equals(User, ESearchCase::IgnoreCase) && Entry.Slot.Equals(Slot, ESearchCase::IgnoreCase);
-	};
-	if (bUnavailable)
-	{
-		if (UnavailableSlots.ContainsByPredicate(Matches)) return;
-		FEMSUnavailableSaveSlot& Entry = UnavailableSlots.AddDefaulted_GetRef();
-		Entry.User = User;
-		Entry.Slot = Slot;
-	}
-	else
-	{
-		if (UnavailableSlots.RemoveAll(Matches) == 0) return;
-	}
-	PersistSaveState();
-}
-
-bool UEMSAutosaveSubsystem::PreflightCarriedCustomFiles(const FString& SourceSlot, const FString& TargetSlot,
-	const TArray<FString>& CarriedFiles, TArray<FPreparedCarriedFile>& OutFiles) const
-{
-	OutFiles.Reset();
-	const UEMSObject* EMS = UEMSObject::Get(this);
-	if (!EMS)
-	{
-		return false;
-	}
-	if (SourceSlot.Equals(TargetSlot, ESearchCase::IgnoreCase))
-	{
-		return true;
-	}
-	for (const FString& File : CarriedFiles)
-	{
-		if (!EMS->DoesCustomSaveExist(SourceSlot, File))
-		{
-			continue;
-		}
-		const FString Path = EMS->CustomSaveFile(File, SourceSlot);
-		FPreparedCarriedFile Prepared;
-		Prepared.FileName = File;
-		if (FSaveFileIntegrity::LoadFromFile(FFileContext(0, Path), Prepared.Data) != EFileValidity::FILE_VALID
-			|| !FSaveFileIntegrity::VerifyLocalFile(Path, Prepared.Data))
-		{
-			LogMessage(FString::Printf(TEXT("Could not read carried custom file %s from %s."), *File, *SourceSlot), true);
-			OutFiles.Reset();
-			return false;
-		}
-		OutFiles.Add(MoveTemp(Prepared));
-	}
-	return true;
-}
-
-bool UEMSAutosaveSubsystem::PrepareSaveTarget(
-	const FString& PreviousSlot,
-	const FString& TargetSlot,
-	const bool bIncludeCheckpointRecord,
-	const bool bRefreshCheckpointActors,
-	const EEMSSlotSwitch SlotSwitch,
-	FPreparedSaveTarget& OutPrepared,
-	FString& OutErrorMessage)
-{
-	OutPrepared = FPreparedSaveTarget();
-	OutErrorMessage.Reset();
-
-	const int32 SaveDataFlags = GetDefault<UEMSAutosaveSettings>()->SaveDataFlags;
-	if (!HasValidSaveDataFlags(SaveDataFlags))
-	{
-		OutErrorMessage = TEXT("The save was not started because no EMS save data groups are enabled.");
-		return false;
-	}
-
-	UEMSObject* EMS = UEMSObject::Get(this);
-	if (!EMS)
-	{
-		return false;
-	}
-
-	OutPrepared.PreviousSlot = PreviousSlot;
-	OutPrepared.SaveUser = EMS->GetCurrentSaveUserName();
-	OutPrepared.bTargetWasUnavailable = IsSlotUnavailable(TargetSlot);
-
-	// Read and verify all carried source files once before touching TargetSlot.
-	const TArray<FString> CarriedFiles = GetCarriedCustomFiles(bIncludeCheckpointRecord);
-	TArray<FPreparedCarriedFile> PreloadedFiles;
-	if (!PreflightCarriedCustomFiles(PreviousSlot, TargetSlot, CarriedFiles, PreloadedFiles))
-	{
-		OutErrorMessage = TEXT("The save was not started because a carried custom file could not be read. The target was not changed.");
-		return false;
-	}
-
-	// Continuing a loaded EMS backup into its own slot: restore it there first, so EMS's auto
-	// backup of that slot's previous files cannot replace the backup the game came from.
-	bool bRestoredOwnBackup = false;
-	if (!RestoreOwnBackupBeforeSave(PreviousSlot, TargetSlot, bRestoredOwnBackup))
-	{
-		return false;
-	}
-
-	// In a streaming session, back up the target's existing Level file before any primary file
-	// is mutated by checkpoint invalidation or carried-file copies. A backup write failure then
-	// leaves TargetSlot completely untouched and available.
-	const FString ValidTarget = FSavePaths::ValidateSaveName(TargetSlot);
-	const bool bStreamingSession = EMS->AutoSaveLoadWorldPartition() || EMS->AutoSaveLoadStreamingLevels();
-	if (SlotSwitch == EEMSSlotSwitch::ContinueSession && bStreamingSession
-		&& !BackUpStreamingLevelForSwitch(*EMS, ValidTarget, PreviousSlot, OutPrepared.bTargetWasUnavailable, SaveDataFlags))
-	{
-		OutErrorMessage = FString::Printf(TEXT("Save refused: the Level data of %s could not be backed up."), *ValidTarget);
-		return false;
-	}
-
-	// Back up every carried file the new snapshot will replace or remove before touching the primary.
-	// The checkpoint record is one of these files when the save carries it forward.
-	const bool bBackUpCarriedFiles = UEMSPluginSettings::Get()->bAutoBackup
-		&& !OutPrepared.bTargetWasUnavailable && !bRestoredOwnBackup
-		&& !PreviousSlot.Equals(ValidTarget, ESearchCase::IgnoreCase);
-	if (bBackUpCarriedFiles)
-	{
-		for (const FString& File : CarriedFiles)
-		{
-			if (EMS->DoesCustomSaveExist(ValidTarget, File)
-				&& !BackUpSaveFileForReplacement(EMS->CustomSaveFile(File, ValidTarget)))
-			{
-				OutErrorMessage = FString::Printf(TEXT("Could not back up carried custom file %s for %s."), *File, *ValidTarget);
-				return false;
-			}
-		}
-	}
-
-	// The target may hold a checkpoint's save (an earlier save of this checkpoint slot, or
-	// a 1.1 checkpoint in the profile slot). Retire that record before anything is written,
-	// so an interrupted overwrite can never be loaded as that checkpoint. A checkpoint save
-	// writes its new record after success.
-	const bool bSkipCheckpointBackup = OutPrepared.bTargetWasUnavailable || bRestoredOwnBackup
-		|| (bBackUpCarriedFiles && bIncludeCheckpointRecord);
-	if (!InvalidateCheckpointStoredIn(TargetSlot, bRefreshCheckpointActors, true, bSkipCheckpointBackup))
-	{
-		OutErrorMessage = TEXT("The save was not started because the checkpoint record in its target slot could not be cleared.");
-		return false;
-	}
-
-	if (!CarryCustomFiles(PreviousSlot, TargetSlot, bIncludeCheckpointRecord, CarriedFiles, PreloadedFiles,
-		bRestoredOwnBackup))
-	{
-		OutErrorMessage = TEXT("The save was not started because its carried custom files could not be copied into the target slot.");
-		return false;
-	}
-
-	// EMS stores the new current slot right away. Until the save ends, the journal names
-	// the slot it left, so a game that ends during the save does not continue from it.
-	BeginSaveJournal(TargetSlot, PreviousSlot);
-
-	if (!SwitchToSaveSlot(TargetSlot, SlotSwitch, &OutPrepared.bRemovedTargetLevelData, false))
-	{
-		// The journal stays while the game is still on the target, so the next start recovers it.
-		if (SlotSwitch == EEMSSlotSwitch::ContinueSession)
-		{
-			if (ReturnFromAbandonedSave(PreviousSlot, TargetSlot, OutPrepared.bRemovedTargetLevelData))
-			{
-				ClearSaveJournal();
-			}
-		}
-		else
-		{
-			ClearSaveJournal();
-		}
-		OutErrorMessage = TEXT("The save was not started because EMS did not switch to its target slot.");
-		return false;
-	}
-
-	OutPrepared.SaveSlot = EMS->GetCurrentSaveGameName();
-	return true;
-}
-
-bool UEMSAutosaveSubsystem::CarryCustomFiles(const FString& SourceSlot, const FString& TargetSlot,
-	const bool bIncludeCheckpointRecord, const TArray<FString>& CarriedFiles, const TArray<FPreparedCarriedFile>& PreloadedFiles,
-	const bool bRestoredOwnBackup)
-{
-	UEMSObject* EMS = UEMSObject::Get(this);
-	const FString ValidSource = FSavePaths::ValidateSaveName(SourceSlot);
-	const FString ValidTarget = FSavePaths::ValidateSaveName(TargetSlot);
-	if (!EMS || EMS->IsAsyncTaskActive(false) || ValidSource.IsEmpty() || ValidTarget.IsEmpty())
-	{
-		return false;
-	}
-	if (ValidSource.Equals(ValidTarget, ESearchCase::IgnoreCase))
-	{
-		return true;
-	}
-
-	// A 1.1 record means "this slot is the checkpoint". Name the slot explicitly
-	// before the record is copied, or the copy would point at the target instead.
-	// An EMS backup is read-only, so its record is upgraded in the target after the copy.
-	// It names the backup's primary slot: EMS replaces the backup's files whenever the primary
-	// is written again, so only the primary can keep (or invalidate) that checkpoint.
-	const FString SourcePrimary = GetPrimarySlotName(ValidSource);
-	const bool bBackupSource = !SourcePrimary.Equals(ValidSource, ESearchCase::IgnoreCase);
-	const FString& RecordFile = GetDefault<UEMSCheckpointSaveGame>()->SaveGameName;
-	bool bUpgradeInTarget = false;
-	bool bDropRecord = false;
-	bool bUpgradedSourceRecord = false;
-	if (bIncludeCheckpointRecord && EMS->DoesCustomSaveExist(ValidSource, RecordFile))
-	{
-		if (!bBackupSource && !UpgradeLegacyCheckpointRecord(ValidSource, FString(), &bUpgradedSourceRecord))
-		{
-			return false;
-		}
-		// A record naming the target names the save this one replaces, so that checkpoint
-		// ends here. A continued backup holds its primary's own record, for example.
-		UEMSCheckpointSaveGame* SourceSave = ResolveCheckpointSave(ValidSource);
-		FEMSCheckpointRecord SourceRecord;
-		bDropRecord = EMSCheckpoint::ResolveRecord(SourceSave, SourcePrimary, SourceRecord)
-			&& FSavePaths::ValidateSaveName(SourceRecord.SaveSlot).Equals(ValidTarget, ESearchCase::IgnoreCase);
-		bUpgradeInTarget = bBackupSource && !bDropRecord && EMSCheckpoint::IsLoadableLegacyRecord(SourceSave);
-	}
-
-	// RestoreOwnBackupBeforeSave already copied every carried file (and deleted missing ones)
-	// from the backup onto its primary slot. Only drop/upgrade the checkpoint record as needed.
-	if (bRestoredOwnBackup)
-	{
-		for (const FString& File : CarriedFiles)
-		{
-			EMS->ClearCachedCustomSave(ValidTarget, File);
-		}
-		if (bIncludeCheckpointRecord && bDropRecord && EMS->DoesCustomSaveExist(ValidTarget, RecordFile))
-		{
-			SetSlotUnavailable(ValidTarget, true);
-			if (!DeleteCustomSaveFile(*EMS, ValidTarget, RecordFile))
-			{
-				LogMessage(FString::Printf(TEXT("Could not remove the outdated custom file %s from %s."), *RecordFile, *ValidTarget), true);
-				return false;
-			}
-		}
-		return !bUpgradeInTarget || UpgradeLegacyCheckpointRecord(ValidTarget, SourcePrimary);
-	}
-
-	TArray<const FPreparedCarriedFile*> Present;
-	TArray<FString> Outdated;
-	Present.Reserve(PreloadedFiles.Num());
-	for (const FString& File : CarriedFiles)
-	{
-		const bool bDropped = bDropRecord && File.Equals(RecordFile, ESearchCase::IgnoreCase);
-		const FPreparedCarriedFile* Loaded = !bDropped
-			? PreloadedFiles.FindByPredicate([&File](const FPreparedCarriedFile& Entry)
-				{
-					return Entry.FileName.Equals(File, ESearchCase::IgnoreCase);
-				})
-			: nullptr;
-		if (Loaded)
-		{
-			Present.Add(Loaded);
-			continue;
-		}
-		if (EMS->DoesCustomSaveExist(ValidTarget, File))
-		{
-			Outdated.Add(File);
-		}
-	}
-
-	for (const FString& File : Outdated)
-	{
-		// The source has no such file, so the target's copy is older data.
-		SetSlotUnavailable(ValidTarget, true);
-		if (!DeleteCustomSaveFile(*EMS, ValidTarget, File))
-		{
-			LogMessage(FString::Printf(TEXT("Could not remove the outdated custom file %s from %s."), *File, *ValidTarget), true);
-			return false;
-		}
-	}
-
-	// Write the prepared bytes directly to keep the previous backup and Slot Info stamp.
-	for (const FPreparedCarriedFile* File : Present)
-	{
-		const FFileContext Target(0, EMS->CustomSaveFile(File->FileName, ValidTarget));
-		const TArray<uint8>* DataToWrite = &File->Data;
-		TArray<uint8> UpgradedRecordData;
-		if (bUpgradedSourceRecord && File->FileName.Equals(RecordFile, ESearchCase::IgnoreCase))
-		{
-			const FFileContext Source(0, EMS->CustomSaveFile(File->FileName, ValidSource));
-			if (FSaveFileIntegrity::LoadFromFile(Source, UpgradedRecordData) != EFileValidity::FILE_VALID
-				|| !FSaveFileIntegrity::VerifyLocalFile(Source.Path, UpgradedRecordData))
-			{
-				LogMessage(FString::Printf(TEXT("Could not prepare carried custom file %s for %s."), *File->FileName, *ValidTarget), true);
-				return false;
-			}
-			DataToWrite = &UpgradedRecordData;
-		}
-
-		SetSlotUnavailable(ValidTarget, true);
-		EMS->ClearCachedCustomSave(ValidTarget, File->FileName);
-		if (!FSaveFileIntegrity::SaveToFile(Target, *DataToWrite))
-		{
-			LogMessage(FString::Printf(TEXT("Could not copy carried custom file %s into %s."), *File->FileName, *ValidTarget), true);
-			return false;
-		}
-	}
-	return !bUpgradeInTarget || UpgradeLegacyCheckpointRecord(ValidTarget, SourcePrimary);
-}
-
-bool UEMSAutosaveSubsystem::RestoreOwnBackupBeforeSave(const FString& CurrentSlot, const FString& TargetSlot,
-	bool& bOutRestored)
-{
-	bOutRestored = false;
-	UGameInstance* GameInstance = GetGameInstance();
-	UEMSObject* EMS = UEMSObject::Get(this);
-	UEMSObjectAdv* EMSAdv = GameInstance ? GameInstance->GetSubsystem<UEMSObjectAdv>() : nullptr;
-	const FString ValidCurrent = FSavePaths::ValidateSaveName(CurrentSlot);
-	const FString ValidTarget = FSavePaths::ValidateSaveName(TargetSlot);
-	if (ValidCurrent.IsEmpty()
-		|| ValidTarget.IsEmpty()
-		|| ValidCurrent.Equals(ValidTarget, ESearchCase::IgnoreCase)
-		|| !GetPrimarySlotName(ValidCurrent).Equals(ValidTarget, ESearchCase::IgnoreCase))
-	{
-		return true;
-	}
-	if (!EMS || !EMSAdv)
-	{
-		return false;
-	}
-
-	/*
-	The game continues a loaded EMS backup into the slot it backs up (Autosave Slot Count 0 or 1, or a
-	manual or checkpoint save of the same name). With "Auto Backup Previous Data", every file EMS writes
-	into that slot first copies the slot's previous file over the backup's. Without this restore, the
-	save would replace the loaded backup with the slot's previous save, file by file, and a failed save
-	would return the game to that mix. EMS's own restore (Copy Save Slot from a backup onto its slot) keeps the backup
-	unchanged, so afterwards those copies write the backup's own data back. The slot's newer save is
-	replaced, as the player chose to continue the backup.
-	The slot's display metadata is restored as well. It is the save's last write, so without it EMS
-	would back up the replaced save's label and save type into the backup.
-	*/
-	TArray<FString> RestoredCustomFiles = GetCarriedCustomFiles(true);
-	const FString& MetadataFile = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
-	const bool bRestoreMetadata = ReadSlotMetadata(*EMS, ValidCurrent) != nullptr;
-	if (bRestoreMetadata)
-	{
-		RestoredCustomFiles.Add(MetadataFile);
-	}
-
-	// Preflight every backup source file EMS CopySaveSlot will read BEFORE excluding ValidTarget,
-	// so a corrupt backup file is rejected without hiding the healthy untouched primary slot.
-	const auto PreflightBackupSourceFile = [](const FString& SavePath, const bool bRequired, const bool bVerifyIntegrity) -> bool
-	{
-		const FFileContext SourceContext(0, SavePath);
-		if (!FSaveFileIntegrity::DoesSaveExist(SourceContext))
-		{
-			return !bRequired;
-		}
-		TArray<uint8> Data;
-		if (FSaveFileIntegrity::LoadFromFile(SourceContext, Data) != EFileValidity::FILE_VALID)
-		{
-			return false;
-		}
-		return !bVerifyIntegrity || FSaveFileIntegrity::VerifyLocalFile(SavePath, Data);
-	};
-	const FString SlotInfoPath = EMS->SlotInfoSaveFile(ValidCurrent);
-	const FString SlotSuffix(EMS::SlotSuffix);
-	const FString ThumbPath = SlotInfoPath.EndsWith(SlotSuffix)
-		? SlotInfoPath.Left(SlotInfoPath.Len() - SlotSuffix.Len()) + EMS::ThumbSuffix
-		: FString();
-	bool bBackupSourcesValid = PreflightBackupSourceFile(SlotInfoPath, true, true)
-		&& PreflightBackupSourceFile(EMS->PlayerSaveFile(ValidCurrent), false, true)
-		&& PreflightBackupSourceFile(EMS->ActorSaveFile(ValidCurrent), false, true)
-		&& (ThumbPath.IsEmpty() || PreflightBackupSourceFile(ThumbPath, false, false));
-	for (int32 Index = 0; bBackupSourcesValid && Index < RestoredCustomFiles.Num(); ++Index)
-	{
-		const FString ValidCustom = FSavePaths::ValidateSaveName(RestoredCustomFiles[Index]);
-		if (!ValidCustom.IsEmpty() && !FSavePaths::IsFileNameReserved(ValidCustom))
-		{
-			bBackupSourcesValid = PreflightBackupSourceFile(EMS->CustomSaveFile(ValidCustom, ValidCurrent), false, true);
-		}
-	}
-	if (!bBackupSourcesValid)
-	{
-		LogMessage(FString::Printf(TEXT("The save was not started: the backup %s has a damaged or unreadable file; %s was not changed."), *ValidCurrent, *ValidTarget), true);
-		return false;
-	}
-
-	SetSlotUnavailable(ValidTarget, true);
-	if (!EMSAdv->CopySaveSlot(ValidTarget, ValidCurrent, ECopySaveSlotType::FullSlot, RestoredCustomFiles, true))
-	{
-		LogMessage(FString::Printf(TEXT("The save was not started: EMS could not restore the backup %s onto %s before saving."), *ValidCurrent, *ValidTarget), true);
-		return false;
-	}
-
-	// A restore keeps the primary files the backup has no copy of. Writing them would back them up
-	// into the backup, so remove them now; the save writes its own.
-	const auto RefuseKeptData = [this, &ValidTarget, &ValidCurrent]()
-	{
-		LogMessage(FString::Printf(TEXT("The save was not started: %s keeps data that its backup %s does not have."), *ValidTarget, *ValidCurrent), true);
-		return false;
-	};
-	for (const EDeleteSlotType Type : { EDeleteSlotType::Player, EDeleteSlotType::Level })
-	{
-		const bool bPlayer = Type == EDeleteSlotType::Player;
-		const FFileContext TargetFile(0, bPlayer ? EMS->PlayerSaveFile(ValidTarget) : EMS->ActorSaveFile(ValidTarget));
-		const FFileContext BackupFile(0, bPlayer ? EMS->PlayerSaveFile(ValidCurrent) : EMS->ActorSaveFile(ValidCurrent));
-		if (FSaveFileIntegrity::DoesSaveExist(BackupFile) || !FSaveFileIntegrity::DoesSaveExist(TargetFile))
-		{
-			continue;
-		}
-		EMS->DeleteDataFromSlot(ValidTarget, Type);
-		if (FSaveFileIntegrity::DoesSaveExist(TargetFile))
-		{
-			return RefuseKeptData();
-		}
-	}
-	if (!bRestoreMetadata && EMS->DoesCustomSaveExist(ValidTarget, MetadataFile)
-		&& !DeleteCustomSaveFile(*EMS, ValidTarget, MetadataFile))
-	{
-		return RefuseKeptData();
-	}
-	for (const FString& File : RestoredCustomFiles)
-	{
-		if (!EMS->DoesCustomSaveExist(ValidCurrent, File)
-			&& EMS->DoesCustomSaveExist(ValidTarget, File)
-			&& !DeleteCustomSaveFile(*EMS, ValidTarget, File))
-		{
-			return RefuseKeptData();
-		}
-	}
-
-	bOutRestored = true;
-	LogMessage(FString::Printf(TEXT("Restored the loaded backup %s onto %s before saving; the newer save in %s was replaced."), *ValidCurrent, *ValidTarget, *ValidTarget), false);
 	return true;
 }
 
 bool UEMSAutosaveSubsystem::ManualSave(const FString& SaveName, FText DisplayName)
 {
-	static const FName ManualSaveReason(TEXT("Manual"));
+	FlushPendingRollbacks();
 
 	UWorld* World = GetWorld();
-	UEMSObject* EMS = UEMSObject::Get(this);
-	const FString Profile = GetSaveProfile();
-	if (!SaveName.TrimStartAndEnd().IsEmpty() && !HasStoredNamePart(SaveName))
-	{
-		// "<profile>_manual_" would be a slot outside the profile, which then becomes the current one.
-		LogMessage(FString::Printf(TEXT("Manual Save refused: EMS cannot store any character of the save name \"%s\"."), *SaveName), true);
-		return false;
-	}
-	if (SaveName.TrimStartAndEnd().IsEmpty()
-		|| Profile.IsEmpty()
-		|| bIsShuttingDown
-		|| bSaveActive
-		|| ActiveSaveTask
-		|| IsCheckpointLoadInProgress()
-		|| IsSaveLoadInProgress()
-		|| PausedOperation != EEMSPausedOperation::None
+	UEMSObject* EMS = GetEMSObject();
+	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
+	if (bIsShuttingDown
+		|| !Op.IsIdle()
+		|| HasPendingRollbackForCurrentUser()
+		|| IsProgressLoadActive()
 		|| !World
 		|| !World->IsGameWorld()
 		|| World->bIsTearingDown
 		|| !EMSAddons::HasPersistenceAuthority(World->GetNetMode())
 		|| !EMS
-		|| IsLevelStreamingBlockingSave()
-		|| IsSavingExcludedOn(World, TEXT("Manual Save"))
-		// A name such as "Old_bak0" would make the slot the read-only backup of another save.
-		|| !CanWriteAddonSave(MakeManualSlotName(Profile, SaveName.TrimStartAndEnd()), TEXT("Manual Save")))
+		|| !Settings
+		|| IsSavingExcludedOn(World, TEXT("Manual Save")))
 	{
 		return false;
 	}
-	if (EMS->IsAsyncTaskActive(false))
+	if (!HasValidSaveDataFlags(Settings->SaveDataFlags))
 	{
-		// A pause that stopped EMS streaming mid-task: accepted, and saved once that work has finished.
-		return WaitForStreamingStuckByPause(EEMSPausedOperation::ManualSave, SaveName, DisplayName);
+		LogMessage(TEXT("Manual Save refused: no EMS save data groups are enabled."), true);
+		return false;
 	}
 
-	StartSave(ManualSaveReason, Profile, ResolveSaveSlotTarget(MakeManualSlotName(Profile, SaveName.TrimStartAndEnd())), nullptr, nullptr,
-		DisplayName.IsEmptyOrWhitespace() ? FText::FromString(SaveName.TrimStartAndEnd()) : DisplayName,
-		EEMSSaveSlotType::Manual, bRunningPausedOperation);
-	return bSaveActive;
+	const FString TrimmedName = SaveName.TrimStartAndEnd();
+	const FString Profile = GetSaveProfile();
+	if (Profile.IsEmpty() || !EMSAutosaveSlotsPrivate::HasStoredNamePart(TrimmedName))
+	{
+		LogMessage(TEXT("Manual Save refused: Save Name is empty or contains no characters EMS can store."), true);
+		return false;
+	}
+
+	const FString TargetSlot = ResolveSaveSlotTarget(MakeManualSlotName(Profile, TrimmedName));
+	if (!CanWriteAddonSave(TargetSlot, TEXT("Manual Save")))
+	{
+		return false;
+	}
+	if (EMS->IsAsyncTaskActive(false) || IsStreamingSaveBlocked(Settings->SaveDataFlags))
+	{
+		LogMessage(TEXT("Manual Save refused: EMS is busy or level streaming is not ready."), true);
+		return false;
+	}
+
+	return StartSave(
+		EMSAutosaveSlotsPrivate::ManualSaveReason,
+		Profile,
+		TargetSlot,
+		nullptr,
+		nullptr,
+		DisplayName.IsEmptyOrWhitespace() ? FText::FromString(TrimmedName) : DisplayName,
+		EEMSSaveSlotType::Manual,
+		/*bBroadcastSyncFailure=*/false);
 }
 
 bool UEMSAutosaveSubsystem::LoadSave(const FString& SlotName)
 {
+	FlushPendingRollbacks();
+
 	UWorld* World = GetWorld();
-	UEMSObject* EMS = UEMSObject::Get(this);
+	UEMSObject* EMS = GetEMSObject();
+	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
 	if (bIsShuttingDown
-		|| bSaveActive
-		|| ActiveSaveTask
-		|| ActiveLoadTask
-		|| IsCheckpointLoadInProgress()
-		|| IsSaveLoadInProgress()
-		|| PausedOperation != EEMSPausedOperation::None
+		|| !Op.IsIdle()
+		|| HasPendingRollbackForCurrentUser()
 		|| !World
 		|| !World->IsGameWorld()
 		|| World->bIsTearingDown
 		|| !EMSAddons::HasPersistenceAuthority(World->GetNetMode())
-		|| !EMS)
+		|| !EMS
+		|| !Settings)
 	{
 		return false;
 	}
-
-	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	if (!Settings || !HasValidSaveDataFlags(Settings->SaveDataFlags))
+	if (!HasValidSaveDataFlags(Settings->SaveDataFlags))
 	{
 		LogMessage(TEXT("Load Save refused: no EMS save data groups are enabled."), true);
 		return false;
 	}
 
 	const FString Slot = FSavePaths::ValidateSaveName(SlotName);
-	if (Slot.IsEmpty() || IsSlotUnavailable(Slot) || !EMS->DoesSaveSlotExist(Slot))
+	if (Slot.IsEmpty()
+		|| IsBackupSaveUserSelected(EMS)
+		|| EMSAutosaveSlotsPrivate::IsReservedSlot(Slot)
+		|| IsPendingRollbackSlot(EMS, Slot)
+		|| !EMS->DoesSaveSlotExist(Slot))
 	{
-		LogMessage(FString::Printf(TEXT("Load Save refused %s: the slot does not exist or is known to be incomplete."), *SlotName), true);
+		LogMessage(FString::Printf(TEXT("Load Save refused %s: the slot does not exist or is reserved."), *SlotName), true);
 		return false;
 	}
 
-	const UEMSInfoSaveGame* Info = EMS->GetSlotInfoObject(Slot);
+	if (!CanOpenSlotArchives(*EMS, Slot, Settings->SaveDataFlags))
+	{
+		return false;
+	}
+
+	const UEMSInfoSaveGame* Info = ReadSlotInfoSafe(*EMS, Slot, /*bAllowBackupFallback=*/true);
 	const FName SavedLevel = Info ? Info->SlotInfo.Level : NAME_None;
 	if (SavedLevel.IsNone())
 	{
@@ -1435,8 +1529,8 @@ bool UEMSAutosaveSubsystem::LoadSave(const FString& SlotName)
 	}
 	if (FAsyncSaveHelpers::IsAsyncTaskActive(ESaveGameMode::MODE_All, false))
 	{
-		// A pause that stopped EMS streaming mid-task: accepted, and loaded once that work has finished.
-		return WaitForStreamingStuckByPause(EEMSPausedOperation::LoadSave, Slot);
+		LogMessage(TEXT("Load Save refused: another EMS save or load is already active."), true);
+		return false;
 	}
 
 	FString TargetPackage = EMSAutosaveMapTravel::ResolveLevelPackage(SavedLevel.ToString());
@@ -1448,20 +1542,15 @@ bool UEMSAutosaveSubsystem::LoadSave(const FString& SlotName)
 	}
 	if (GEngine && FPackageName::IsShortPackageName(TargetPackage))
 	{
-		// Keep Unreal's travel-failure callback for missing maps. When a short name exists,
-		// store the full package Unreal resolves so the arrival check uses the same name.
 		GEngine->MakeSureMapNameIsValid(TargetPackage);
 	}
 
-	// A request queued before the load describes progress that is about to be replaced.
 	if (PendingRequest.IsPending())
 	{
 		CancelPendingRequest(TEXT("Pending autosave canceled because a save load started."), false);
 	}
 	ClearCheckpointPlayerPlacement();
 
-	// The normal EMS switch: data comes from the slot's disk files. Clearing user data also
-	// drops this session's multi-level and streaming memory, which belongs to the old progress.
 	const FString PreviousSlot = EMS->GetCurrentSaveGameName();
 	const FString User = EMS->GetCurrentSaveUserName();
 	EMS->SetCurrentSaveGameName(Slot);
@@ -1470,193 +1559,71 @@ bool UEMSAutosaveSubsystem::LoadSave(const FString& SlotName)
 		LogMessage(FString::Printf(TEXT("Load Save could not make %s the current EMS slot."), *Slot), true);
 		return false;
 	}
-	EMS->ClearUserData();
-	SlotBeforeTravelLoad = PreviousSlot;
-
-	SaveBeingLoaded = Slot;
-	SaveLoadUser = User;
-	SaveLoadLevel = FName(*TargetPackage);
-	bSaveLoadAfterTravel = true;
 	EMSAutosaveMapTravel::NormalizeReverseLevelRedirects();
-	UGameplayStatics::OpenLevel(this, SaveLoadLevel, true);
+
+	Op.Kind = EEMSOperationKind::TravelingToLoadSave;
+	Op.LoadSlot = Slot;
+	Op.LoadUser = User;
+	Op.LoadLevel = FName(*TargetPackage);
+	Op.SlotBeforeLoad = PreviousSlot;
+
+	UGameplayStatics::OpenLevel(this, Op.LoadLevel, true);
+	return true;
+}
+
+bool UEMSAutosaveSubsystem::CanOpenSlotArchives(UEMSObject& EMS, const FString& Slot, const int32 SaveDataFlags) const
+{
+	// Streaming startup can read Level data on arrival even for Player-only loads.
+	const bool bMayReadLevel = EMSFLAG::IsLevel(SaveDataFlags) || (FSettingHelpers::IsContainingStreamMultiLevelSave()
+		&& UEMSPluginSettings::Get()->LevelStreamSaving != EAutoSaveStreamMethod::Disabled);
+	if (!EMSAutosaveSlotsPrivate::CanOpenArchive(EMS.SlotInfoSaveFile(Slot))
+		|| (EMSFLAG::IsPlayer(SaveDataFlags) && !EMSAutosaveSlotsPrivate::CanOpenArchive(EMS.PlayerSaveFile(Slot)))
+		|| (bMayReadLevel && !EMSAutosaveSlotsPrivate::CanOpenArchive(EMS.ActorSaveFile(Slot))))
+	{
+		LogMessage(FString::Printf(TEXT("Load refused: Slot, Player, or Level data in %s cannot be safely read or recovered."), *Slot), true);
+		return false;
+	}
 	return true;
 }
 
 void UEMSAutosaveSubsystem::BeginSaveLoad(UWorld* LoadedWorld)
 {
-	bSaveLoadAfterTravel = false;
 	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	UEMSObject* EMS = UEMSObject::Get(this);
-	if (!Settings || !HasValidSaveDataFlags(Settings->SaveDataFlags)
-		|| !EMS || !LoadedWorld || !EMSAddons::HasPersistenceAuthority(LoadedWorld->GetNetMode()))
+	UEMSObject* EMS = GetEMSObject();
+	if (!Settings
+		|| !HasValidSaveDataFlags(Settings->SaveDataFlags)
+		|| !EMS
+		|| !LoadedWorld
+		|| !EMSAddons::HasPersistenceAuthority(LoadedWorld->GetNetMode()))
 	{
-		FailSaveLoad(TEXT("The save could not be loaded because the new world is not valid for loading."));
+		FailActiveLoad(TEXT("The save could not be loaded because the new world is not valid for loading."));
 		return;
 	}
-	if (!IsCurrentSaveContext(EMS, SaveBeingLoaded, SaveLoadUser))
+	if (!IsCurrentSaveContext(EMS, Op.LoadSlot, Op.LoadUser))
 	{
-		FailSaveLoad(TEXT("Save loading was canceled because the current EMS user or slot changed during travel."));
+		FailActiveLoad(TEXT("Save loading was canceled because the current EMS user or slot changed during travel."));
 		return;
 	}
-	const FName LoadedLevel(*FLevelHelpers::GetWorldLevelName(LoadedWorld, false));
-	const FName RedirectedLoadedLevel(*FLevelHelpers::GetWorldLevelName(LoadedWorld, true));
-	if (LoadedLevel != SaveLoadLevel && RedirectedLoadedLevel != SaveLoadLevel)
+
+	const FString TargetLevelName = Op.LoadLevel.ToString();
+	const FString LoadedLevelName = FLevelHelpers::GetWorldLevelName(LoadedWorld, false);
+	const FString RedirectedLevelName = FLevelHelpers::GetWorldLevelName(LoadedWorld, true);
+	const bool bShortTarget = FPackageName::IsShortPackageName(TargetLevelName);
+	const bool bMatchesLoaded = bShortTarget
+		? FPackageName::GetShortName(LoadedLevelName).Equals(TargetLevelName, ESearchCase::IgnoreCase)
+		: LoadedLevelName.Equals(TargetLevelName, ESearchCase::IgnoreCase);
+	const bool bMatchesRedirected = bShortTarget
+		? FPackageName::GetShortName(RedirectedLevelName).Equals(TargetLevelName, ESearchCase::IgnoreCase)
+		: RedirectedLevelName.Equals(TargetLevelName, ESearchCase::IgnoreCase);
+	if (!bMatchesLoaded && !bMatchesRedirected)
 	{
-		FailSaveLoad(FString::Printf(TEXT("Save travel ended in a different map than %s."), *SaveLoadLevel.ToString()));
+		FailActiveLoad(FString::Printf(TEXT("Save travel ended in a different map than %s."), *TargetLevelName));
 		return;
 	}
 
 	EMS->AssignLevelName(LoadedWorld);
-
-	// The game's Begin Play may already have started an EMS load of this slot.
-	// Starting a second one would fail, so report that load's own result instead.
-	if (IsGameLoadActive(FAsyncSaveHelpers::GetMode(Settings->SaveDataFlags)))
+	if (!StartLoadTask(LoadedWorld, EEMSOperationKind::LoadingSave))
 	{
-		if (!AdoptRunningLoad())
-		{
-			FailSaveLoad(TEXT("An EMS load was already running after travel, but it is not one load of the configured Save Data, so Load Save cannot report it."));
-		}
-		return;
-	}
-
-	ActiveLoadTask = UEMSAsyncLoadGame::AsyncLoadActors(this, Settings->SaveDataFlags, true);
-	if (!ActiveLoadTask)
-	{
-		FailSaveLoad(TEXT("The save could not be loaded because EMS could not start a load operation."));
-		return;
-	}
-	bTrackedLoadFinishing = false;
-	ActiveLoadTask->OnCompleted.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadCompleted);
-	ActiveLoadTask->OnFailed.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadFailed);
-	ActiveLoadTask->Activate();
-}
-
-bool UEMSAutosaveSubsystem::AdoptRunningLoad()
-{
-	const UEMSAutosaveSettings* Settings = GetDefault<UEMSAutosaveSettings>();
-	if (!Settings)
-	{
-		return false;
-	}
-
-	// Adopt the single running load that can satisfy the request. EMS can also
-	// run a disjoint load at the same time, such as Level during a Player load.
-	const ESaveGameMode Required = FAsyncSaveHelpers::GetMode(Settings->SaveDataFlags);
-	UEMSAsyncLoadGame* Running = nullptr;
-	for (TObjectIterator<UEMSAsyncLoadGame> It; It; ++It)
-	{
-		if (IsValid(*It) && It->IsActive() && (It->Mode == ESaveGameMode::MODE_All || It->Mode == Required))
-		{
-			if (Running)
-			{
-				return false;
-			}
-			Running = *It;
-		}
-	}
-
-	if (!Running)
-	{
-		return false;
-	}
-
-	AdoptedLoadTask = Running;
-	bTrackedLoadFinishing = false;
-	Running->OnCompleted.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadCompleted);
-	Running->OnFailed.AddUniqueDynamic(this, &UEMSAutosaveSubsystem::HandleLoadFailed);
-	LogMessage(TEXT("Reporting the result of the EMS load the game started on arrival."));
-	return true;
-}
-
-void UEMSAutosaveSubsystem::CompleteSaveLoad()
-{
-	if (!IsCurrentSaveContext(UEMSObject::Get(this), SaveBeingLoaded, SaveLoadUser))
-	{
-		FailSaveLoad(TEXT("Save loading completed after the current EMS user or slot changed."));
-		return;
-	}
-
-	const FString LoadedSlot = SaveBeingLoaded;
-	ResetSaveLoadState();
-	MarkSessionProgressCurrent();
-	MarkCurrentSlotLoaded();
-	LogMessage(FString::Printf(TEXT("Loaded save %s."), *LoadedSlot));
-	RefreshCheckpointActorsFromSaveData();
-	OnSaveLoaded.Broadcast(LoadedSlot);
-}
-
-void UEMSAutosaveSubsystem::FailSaveLoad(const FString& Message)
-{
-	const FString FailedSlot = SaveBeingLoaded;
-	ResetSaveLoadState();
-	LogMessage(Message, true);
-	RefreshCheckpointActorsFromSaveData();
-	if (!FailedSlot.IsEmpty())
-	{
-		bPausedOperationFailureReported |= bRunningPausedOperation;
-		OnSaveLoadFailed.Broadcast(FailedSlot);
-	}
-}
-
-void UEMSAutosaveSubsystem::ResetSaveLoadState()
-{
-	ReleaseAdoptedLoadTask();
-	SaveBeingLoaded.Reset();
-	SaveLoadUser.Reset();
-	SaveLoadLevel = NAME_None;
-	bSaveLoadAfterTravel = false;
-	bTrackedLoadFinishing = false;
-	if (!bCheckpointLoadAfterTravel)
-	{
-		SlotBeforeTravelLoad.Reset();
-	}
-}
-
-bool UEMSAutosaveSubsystem::IsCurrentSaveContext(const UEMSObject* EMS, const FString& Slot, const FString& User)
-{
-	return EMS
-		&& EMS->GetCurrentSaveUserName().Equals(User, ESearchCase::IgnoreCase)
-		&& EMS->GetCurrentSaveGameName().Equals(Slot, ESearchCase::IgnoreCase);
-}
-
-void UEMSAutosaveSubsystem::ReturnFromFailedTravel(const FString& LoadingSlot, const FString& LoadingUser)
-{
-	UEMSObject* EMS = UEMSObject::Get(this);
-	const FString Previous = SlotBeforeTravelLoad;
-	SlotBeforeTravelLoad.Reset();
-	if (Previous.IsEmpty() || !IsCurrentSaveContext(EMS, LoadingSlot, LoadingUser))
-	{
-		return;
-	}
-
-	// The old world keeps running, so its progress stays current. Its session memory was
-	// already cleared for the load, so EMS reads that slot from disk again.
-	EMS->SetCurrentSaveGameName(Previous);
-	if (!EMS->GetCurrentSaveGameName().Equals(Previous, ESearchCase::IgnoreCase))
-	{
-		LogMessage(FString::Printf(TEXT("The load's travel failed and EMS did not switch back to %s."), *Previous), true);
-	}
-}
-
-void UEMSAutosaveSubsystem::HandleTravelFailure(UWorld* World, ETravelFailure::Type FailureType, const FString& ErrorString)
-{
-	if (bIsShuttingDown || (World && World->GetGameInstance() != GetGameInstance()))
-	{
-		return;
-	}
-
-	// The map was not opened, so the load cannot start. Without this the load would wait
-	// for its map forever and block every later save.
-	if (bSaveLoadAfterTravel)
-	{
-		ReturnFromFailedTravel(SaveBeingLoaded, SaveLoadUser);
-		FailSaveLoad(FString::Printf(TEXT("Load Save could not open %s (%s): %s"),
-			*SaveLoadLevel.ToString(), ETravelFailure::ToString(FailureType), *ErrorString));
-	}
-	else if (bCheckpointLoadAfterTravel)
-	{
-		ReturnFromFailedTravel(CheckpointLoadSlot, CheckpointLoadUser);
-		FailCheckpointLoad(FString::Printf(TEXT("Load Last Checkpoint could not open %s (%s): %s"),
-			*CheckpointBeingLoaded.World.ToString(), ETravelFailure::ToString(FailureType), *ErrorString));
+		FailActiveLoad(TEXT("The save could not be loaded because EMS could not start a load operation."));
 	}
 }

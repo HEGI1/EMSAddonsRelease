@@ -4,19 +4,6 @@
 #include "CoreMinimal.h"
 #include "EMSAutosaveTypes.generated.h"
 
-/** A target that may contain an incomplete snapshot, scoped to its EMS user. */
-USTRUCT()
-struct FEMSUnavailableSaveSlot
-{
-	GENERATED_BODY()
-
-	UPROPERTY()
-	FString User;
-
-	UPROPERTY()
-	FString Slot;
-};
-
 UENUM(BlueprintType)
 enum class EEMSSaveSlotType : uint8
 {
@@ -40,7 +27,7 @@ struct EMSADDONSAUTOSAVE_API FEMSSaveSlotDetails
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "EMS Addons|Autosave and Checkpoints|Saves")
 	EEMSSaveSlotType SaveType = EEMSSaveSlotType::Autosave;
 
-	/** EMS save time, as returned by Get Named Slot Info. Renaming does not change it. */
+	/** EMS save time, as returned by Get Named Save Slot. Renaming does not change it. */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "EMS Addons|Autosave and Checkpoints|Saves")
 	FDateTime TimeStamp;
 };
@@ -51,11 +38,8 @@ struct EMSADDONSAUTOSAVE_API FEMSCheckpointRecord
 {
 	GENERATED_BODY()
 
-	/** Version 2: checkpoints are stored in their own EMS slot (Save Slot). */
+	/** Current checkpoint record schema version. */
 	static constexpr int32 CurrentVersion = 2;
-
-	/** Version 1 (1.1): the checkpoint is the slot that holds the record. Migrated when read. */
-	static constexpr int32 LegacyVersion = 1;
 
 	/** Serialized checkpoint-record version used to reject incompatible metadata. */
 	UPROPERTY(SaveGame, VisibleAnywhere, BlueprintReadOnly, Category = "EMS Addons|Autosave and Checkpoints|Record")
@@ -81,7 +65,7 @@ struct EMSADDONSAUTOSAVE_API FEMSCheckpointRecord
 	UPROPERTY(SaveGame, VisibleAnywhere, BlueprintReadOnly, Category = "EMS Addons|Autosave and Checkpoints|Record")
 	FString SaveSlot;
 
-	/** Returns true when this record contains a supported version, checkpoint ID, world and slot. */
+	/** Returns true when this record contains a supported version, checkpoint ID, world, and slot. */
 	bool IsValid() const
 	{
 		return Version == CurrentVersion && CheckpointId.IsValid() && !World.IsNull() && !SaveSlot.IsEmpty();
@@ -101,7 +85,8 @@ struct EMSADDONSAUTOSAVE_API FEMSCheckpointRecord
 	/** The same saved snapshot, rather than a later activation of this actor. */
 	bool HasSameActivation(const FEMSCheckpointRecord& Other) const
 	{
-		return HasSameIdentity(Other) && ActivatedAt == Other.ActivatedAt
+		return HasSameIdentity(Other)
+			&& ActivatedAt == Other.ActivatedAt
 			&& SaveSlot.Equals(Other.SaveSlot, ESearchCase::IgnoreCase);
 	}
 };

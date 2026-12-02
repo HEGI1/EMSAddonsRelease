@@ -22,7 +22,7 @@
 
 #define LOCTEXT_NAMESPACE "EMSCheckpoint"
 
-namespace
+namespace EMSCheckpointPrivate
 {
 	constexpr float CheckpointMetadataWatchInterval = 0.25f;
 }
@@ -77,11 +77,6 @@ void AEMSCheckpoint::BeginPlay()
 	if (UGameInstance* GameInstance = GetGameInstance())
 	{
 		Autosave = GameInstance->GetSubsystem<UEMSAutosaveSubsystem>();
-		if (Autosave)
-		{
-			Autosave->OnCheckpointLoaded.AddUniqueDynamic(this, &AEMSCheckpoint::HandleCheckpointLoaded);
-			Autosave->OnCheckpointLoadFailed.AddUniqueDynamic(this, &AEMSCheckpoint::HandleCheckpointLoadFailed);
-		}
 	}
 
 	// A checkpoint whose level or World Partition cell streamed in after the load
@@ -111,15 +106,6 @@ void AEMSCheckpoint::EndPlay(const EEndPlayReason::Type EndPlayReason)
 		EMS->OnPlayerLoaded.RemoveDynamic(this, &AEMSCheckpoint::HandleEMSPlayerLoaded);
 	}
 
-	if (UGameInstance* GameInstance = GetGameInstance())
-	{
-		if (UEMSAutosaveSubsystem* Autosave = GameInstance->GetSubsystem<UEMSAutosaveSubsystem>())
-		{
-			Autosave->OnCheckpointLoaded.RemoveDynamic(this, &AEMSCheckpoint::HandleCheckpointLoaded);
-			Autosave->OnCheckpointLoadFailed.RemoveDynamic(this, &AEMSCheckpoint::HandleCheckpointLoadFailed);
-		}
-	}
-
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearAllTimersForObject(this);
@@ -134,6 +120,7 @@ void AEMSCheckpoint::EndPlay(const EEndPlayReason::Type EndPlayReason)
 		Trigger->SetCollisionEnabled(SavedTriggerCollision);
 	}
 	bWaitingForCheckpointLoad = false;
+	bRestorePlayerToCenterOnArm = false;
 	bLoadWatchScheduled = false;
 	bArmWatchScheduled = false;
 	bWaitingForPlayerPawn = false;
@@ -187,6 +174,8 @@ void AEMSCheckpoint::ResetCheckpoint()
 	const bool bWasPending = bActivationPending;
 	bActivatedThisSession = false;
 	bActivationPending = false;
+	bActivationSaving = false;
+	bActivatedBeforePending = false;
 	bForceSaveNextActivation = true;
 	bRestorePlayerToCenterOnArm = false;
 
@@ -216,25 +205,35 @@ void AEMSCheckpoint::ResetCheckpoint()
 void AEMSCheckpoint::MarkActivationPending()
 {
 	bActivationPending = true;
-	if (bTriggerOnce)
+}
+
+void AEMSCheckpoint::MarkActivationSaving()
+{
+	if (!bActivationSaving)
 	{
-		bActivatedThisSession = true;
+		bActivatedBeforePending = bActivatedThisSession;
+		bActivationSaving = true;
 	}
+	bActivationPending = true;
+	bActivatedThisSession = true;
 }
 
 void AEMSCheckpoint::MarkActivationCommitted()
 {
 	bActivationPending = false;
+	bActivationSaving = false;
 	bActivatedThisSession = true;
+	bActivatedBeforePending = true;
 	bForceSaveNextActivation = false;
 }
 
 void AEMSCheckpoint::MarkActivationFailed()
 {
 	bActivationPending = false;
-	if (bTriggerOnce)
+	if (bActivationSaving)
 	{
-		bActivatedThisSession = false;
+		bActivatedThisSession = bActivatedBeforePending;
+		bActivationSaving = false;
 	}
 }
 
@@ -276,6 +275,12 @@ void AEMSCheckpoint::DisableTriggerForCheckpointLoad()
 	{
 		SavedTriggerCollision = Trigger->GetCollisionEnabled();
 	}
+
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(ArmWatchTimer);
+	}
+	bArmWatchScheduled = false;
 
 	// Unarm before collision is disabled. This ordering covers a load that starts
 	// after normal gameplay has already armed the checkpoint.
@@ -511,7 +516,7 @@ void AEMSCheckpoint::ScheduleCheckpointMetadataWatch()
 				CheckpointMetadataWatchTimer,
 				this,
 				&AEMSCheckpoint::ResolveCheckpointMetadataWatch,
-				CheckpointMetadataWatchInterval,
+				EMSCheckpointPrivate::CheckpointMetadataWatchInterval,
 				false);
 		}
 	}
@@ -616,7 +621,7 @@ void AEMSCheckpoint::HandleEMSPlayerLoaded(const APlayerController* LoadedPlayer
 	RestoreTriggerCollision();
 }
 
-void AEMSCheckpoint::HandleCheckpointLoaded(FEMSCheckpointRecord Checkpoint)
+void AEMSCheckpoint::HandleCheckpointLoaded(const FEMSCheckpointRecord& Checkpoint)
 {
 	if (!Checkpoint.IsValid())
 	{
@@ -643,21 +648,6 @@ void AEMSCheckpoint::HandleCheckpointLoaded(FEMSCheckpointRecord Checkpoint)
 
 	// Other checkpoints were also unarmed for player restoration. Rearm them from
 	// the current slot metadata after the complete checkpoint load has finished.
-	RefreshTriggerCollisionFromSaveData(Autosave);
-}
-
-void AEMSCheckpoint::HandleCheckpointLoadFailed(FEMSCheckpointRecord Checkpoint)
-{
-	if (!Checkpoint.IsValid())
-	{
-		return;
-	}
-
-	UGameInstance* GameInstance = GetGameInstance();
-	UEMSAutosaveSubsystem* Autosave = GameInstance ? GameInstance->GetSubsystem<UEMSAutosaveSubsystem>() : nullptr;
-
-	// Failure does not consume the checkpoint record. The matching actor remains
-	// locked by its metadata; every other actor is safely rearmed.
 	RefreshTriggerCollisionFromSaveData(Autosave);
 }
 

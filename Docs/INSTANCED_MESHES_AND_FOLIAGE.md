@@ -29,10 +29,11 @@ Store per-instance numbers, such as health or regrowth progress, with **Set Inst
 
 ## Good to know
 
-- **Replace Instance** and gameplay-value writes can fail while EMS is saving or loading, or while the affected area is still restoring. Try again once restoration finishes.
+- **Replace Instance** and gameplay-value writes can be refused during World Partition startup, an EMS Level save or load, or restoration of the affected area. Try again when that work finishes.
 - Avoid giving unique gameplay values to instances that sit exactly on top of each other; they can't always be told apart.
 - If you substantially rearrange instances in a later game version, older saved changes to them may no longer apply.
-- Limits per save: 4,096 changed components or foliage types, and 500,000 changes. Each addition, removal, custom-data change, and gameplay-value change counts once; a move counts twice.
+- Each save can store up to 4,096 changed components or foliage types and 500,000 changes. Additions, removals, custom-data changes, and gameplay-value changes count once each. A move counts twice.
+- Each manager supports up to 4,096 generated replacement sources. Swaps using the same original source and replacement mesh share a generated source.
 - Saving runs on the server or in standalone. Replication is your project's responsibility.
 
 ## Blueprint nodes
