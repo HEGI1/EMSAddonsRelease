@@ -988,14 +988,18 @@ bool UEMSAutosaveSubsystem::PrepareSaveTarget(
 	}
 
 	const bool bSlotSwitch = !ValidPrevious.Equals(ValidTarget, ESearchCase::IgnoreCase);
-	if (EMS->DoesSaveSlotExist(ValidTarget)
-		&& !CaptureOverwriteFiles(*EMS, ValidTarget, bSlotSwitch, SaveDataFlags, CarriedFiles, OutTargetFiles))
+	const FFileContext SlotInfo(0, EMS->SlotInfoSaveFile(ValidTarget));
+	// A slot directory can contain recoverable files even when Slot.sav is missing.
+	// Console storage has no slot directory to check, so always use file-level rollback there.
+	const bool bPreserveTargetFiles = FSettingHelpers::IsConsoleFileSystem()
+		|| EMS->DoesSaveSlotExist(ValidTarget)
+		|| IFileManager::Get().DirectoryExists(*FPaths::GetPath(FSavePaths::GetBaseSavePath(SlotInfo.Path)));
+	if (bPreserveTargetFiles && !CaptureOverwriteFiles(*EMS, ValidTarget, bSlotSwitch, SaveDataFlags, CarriedFiles, OutTargetFiles))
 	{
 		LogMessage(FString::Printf(TEXT("The save was not started because the existing slot %s could not be preserved."), *ValidTarget), true);
 		return false;
 	}
 
-	const FFileContext SlotInfo(0, EMS->SlotInfoSaveFile(ValidTarget));
 	if (!EMSAutosaveSlotsPrivate::CanOpenArchive(SlotInfo.Path))
 	{
 		// EMS reads Slot.sav before stamping an overwrite. Remove the unreadable primary
@@ -1390,24 +1394,6 @@ void UEMSAutosaveSubsystem::DeleteSaveSlotData(UEMSObject& EMS, const FString& S
 	}
 
 	EMS.DeleteAllSaveDataForSlot(ValidSlot);
-	if (!FSettingHelpers::IsConsoleFileSystem())
-	{
-		return;
-	}
-
-	// Console file systems cannot enumerate slot directories; explicitly delete uncached addon files.
-	const FString& MetadataFile = GetDefault<UEMSSaveSlotMetadata>()->SaveGameName;
-	if (EMS.DoesCustomSaveExist(ValidSlot, MetadataFile))
-	{
-		DeleteCustomSaveFile(EMS, ValidSlot, MetadataFile);
-	}
-	for (const FString& File : GetCarriedCustomFiles(true))
-	{
-		if (EMS.DoesCustomSaveExist(ValidSlot, File))
-		{
-			DeleteCustomSaveFile(EMS, ValidSlot, File);
-		}
-	}
 }
 
 bool UEMSAutosaveSubsystem::HasWrittenSlotInfo(const FString& SlotName, const double WriteStartSeconds) const

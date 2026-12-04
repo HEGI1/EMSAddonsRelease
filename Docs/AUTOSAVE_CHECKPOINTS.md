@@ -138,7 +138,7 @@ If another EMS task or active streaming prevents a save or load from starting, l
 
 ### Failed and interrupted saves
 
-If an addon save fails or is interrupted by map travel or orderly shutdown, the addon rolls back changes to an existing target slot and its EMS backups. A new target slot is discarded. The addon returns to the previous slot if the failed slot is still selected for that EMS user.
+If an addon save fails or is interrupted by map travel or orderly shutdown, the addon rolls back changes to the target slot and its EMS backups. Existing Level and custom save files are preserved even if the target was already missing its `Slot.sav` metadata. The save list still requires `Slot.sav`. A failed first save is cleaned up, and the addon returns to the previous slot if the failed slot is still selected for that EMS user.
 
 **Load Save** and **Load Last Checkpoint** return `false` while a rollback is pending for the selected user. A failed same-map checkpoint load or failed map open restores the previous slot if the load's save user and target slot are still current.
 

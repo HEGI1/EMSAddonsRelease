@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.7 - 2026-12-04
+
+### Fixed
+
+- Failed saves preserve existing Level and other save files when a target slot is missing its `Slot.sav` metadata.
+
 ## 1.4.6 - 2026-12-02
 
 ### Fixed
